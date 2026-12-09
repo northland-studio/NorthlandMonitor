@@ -51,6 +51,8 @@ function sanitizeShot(text) {
         .replace(/\x1b[@-Z\\-_]/g, '')
         .replace(/^bash: (?:无法设定终端进程组|此 shell 中无任务控制).*$\n?/gm, '')
         .replace(/^bash: (?:cannot set terminal process group|no job control in this shell).*$\n?/gm, '')
+        // 提示符（user@host:cwd# / user@host:cwd$）：前端已经有 "$ cmd" 行，留着只会重复刷屏
+        .replace(/[\w.-]+@[\w.-]+:[^\n#$]*[#$]\s?/g, '')
         .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
 }
 
