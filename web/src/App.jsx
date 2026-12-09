@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from './lib/api.js';
 import { useToast } from './components/ui.jsx';
-import { IconOverview, IconAlert, IconAddNode, IconSettings, IconLogout, IconSun, IconMoon, IconStorage } from './components/icons.jsx';
+import { IconOverview, IconAlert, IconAddNode, IconSettings, IconLogout, IconSun, IconMoon, IconStorage, IconTerminal, IconShield } from './components/icons.jsx';
 import Login from './pages/Login.jsx';
 import Overview from './pages/Overview.jsx';
 import NodeDetail from './pages/NodeDetail.jsx';
@@ -9,11 +9,15 @@ import Alerts from './pages/Alerts.jsx';
 import AddNode from './pages/AddNode.jsx';
 import Settings from './pages/Settings.jsx';
 import Storage from './pages/Storage.jsx';
+import TerminalPage from './pages/Terminal.jsx';
+import SSH from './pages/SSH.jsx';
 
 const NAV = [
     ['overview', '总览', IconOverview],
     ['alerts', '告警', IconAlert],
     ['storage', '对象存储', IconStorage],
+    ['terminal', '节点终端', IconTerminal],
+    ['ssh', 'SSH 管理', IconShield],
     ['add', '添加节点', IconAddNode],
     ['settings', '设置', IconSettings]
 ];
@@ -146,7 +150,7 @@ export default function App() {
                             <span>退出</span>
                         </button>
                     </div>
-                    <div className="side-version">v2.1.0 · {stats.online}/{stats.servers} 在线</div>
+                    <div className="side-version">v2.2.0 · {stats.online}/{stats.servers} 在线</div>
                 </div>
             </aside>
 
@@ -157,6 +161,8 @@ export default function App() {
                 {route.name === 'node' && <NodeDetail id={route.id} onBack={() => setRoute({ name: 'overview' })} toast={toast.push} session={session} />}
                 {route.name === 'alerts' && <Alerts toast={toast.push} />}
                 {route.name === 'storage' && <Storage toast={toast.push} session={session} />}
+            {route.name === 'terminal' && <TerminalPage toast={toast.push} session={session} />}
+            {route.name === 'ssh' && <SSH toast={toast.push} session={session} />}
                 {route.name === 'add' && <AddNode toast={toast.push} session={session} />}
                 {route.name === 'settings' && <Settings toast={toast.push} session={session} />}
             </main>

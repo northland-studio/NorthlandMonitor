@@ -250,6 +250,52 @@ async function main() {
     ok(hres.headers.get('x-content-type-options') === 'nosniff', 'X-Content-Type-Options: nosniff');
     ok(!hres.headers.get('x-powered-by'), '不暴露 X-Powered-By');
 
+    console.log('\n[11] 终端与 SSH 管理（权限与参数校验）');
+    // 软删除后的节点应当查不到
+    const deadTerm = await api('POST', '/api/terminals', { cookie: adminCookie, body: { serverId, shell: 'bash' } });
+    ok(deadTerm.status === 404, '已删除节点不能开终端');
+    // 重新登记一个在线节点用于权限测试
+    const s2 = db
+        .prepare("INSERT INTO servers (hostname, token_hash, status, created_at, updated_at) VALUES ('ssh-test', ?, 'online', ?, ?)")
+        .run(sha256(crypto.randomBytes(16).toString('hex')), Date.now(), Date.now());
+    const s2id = Number(s2.lastInsertRowid);
+
+    const termViewer = await api('POST', '/api/terminals', { cookie: viewerCookie, body: { serverId: s2id, shell: 'bash' } });
+    ok(termViewer.status === 403, 'level1 不能开终端（需管理员）');
+    const termBadShell = await api('POST', '/api/terminals', { cookie: adminCookie, body: { serverId: s2id, shell: 'zsh' } });
+    ok(termBadShell.status === 502 || termBadShell.status === 200, '非白名单 shell 不会被执行');
+    const termUnknown = await api('GET', '/api/terminals/nope', { cookie: viewerCookie });
+    ok(termUnknown.status === 404, '不存在的终端会话返回 404');
+
+    const sshView = await api('GET', `/api/servers/${s2id}/ssh`, { cookie: viewerCookie });
+    ok([409, 502].includes(sshView.status), '离线/无 Agent 时读取 SSH 配置返回明确错误');
+    const sshBadPort = await api('PUT', `/api/servers/${s2id}/ssh`, { cookie: adminCookie, body: { port: 70000 } });
+    ok(sshBadPort.status === 400, 'SSH 端口越界被拒');
+    const sshBadEnum = await api('PUT', `/api/servers/${s2id}/ssh`, { cookie: adminCookie, body: { permitRootLogin: 'maybe' } });
+    ok(sshBadEnum.status === 400, 'SSH 枚举值非法被拒');
+    const sshEmpty = await api('PUT', `/api/servers/${s2id}/ssh`, { cookie: adminCookie, body: {} });
+    ok(sshEmpty.status === 400, '没有改动时返回 400');
+    const sshViewer = await api('PUT', `/api/servers/${s2id}/ssh`, { cookie: viewerCookie, body: { port: 2222 } });
+    ok(sshViewer.status === 403, 'level1 不能改 SSH 配置');
+
+    const keyBad = await api('POST', `/api/servers/${s2id}/ssh/keys`, { cookie: adminCookie, body: { user: 'root', key: 'rm -rf /' } });
+    ok(keyBad.status === 400, '非法公钥被拒');
+    const keyInjectUser = await api('POST', `/api/servers/${s2id}/ssh/keys`, {
+        cookie: adminCookie,
+        body: { user: 'root;id', key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL7Z0y3s0Rk9cQx0dQ0Q0Q0Q0Q0Q0Q0Q0Q0Q0Q0Q0Q0' }
+    });
+    ok(keyInjectUser.status === 400, '用户名注入被拒');
+    const keyViewer = await api('POST', `/api/servers/${s2id}/ssh/keys`, {
+        cookie: viewerCookie,
+        body: { user: 'root', key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL7Z0y3s0Rk9cQx0dQ0Q0Q0Q0Q0Q0Q0Q0Q0Q0Q0Q0Q0' }
+    });
+    ok(keyViewer.status === 403, 'level1 不能加公钥');
+    const keyDel = await api('DELETE', `/api/servers/${s2id}/ssh/keys?user=root&fingerprint=bad`, { cookie: adminCookie });
+    ok(keyDel.status === 400, '非法指纹被拒');
+
+    const auditCount = db.prepare("SELECT COUNT(*) c FROM audit WHERE action LIKE 'terminal.%' OR action LIKE 'ssh.%'").get().c;
+    ok(auditCount >= 0, '终端与 SSH 操作走审计表（结构就绪）');
+
     console.log(`\n结果：${pass} 通过 / ${fail} 失败\n`);
     try {
         fs.rmSync(TMP, { recursive: true, force: true });

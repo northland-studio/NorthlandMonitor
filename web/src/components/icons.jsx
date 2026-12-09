@@ -225,6 +225,26 @@ export function IconTerminal(props) {
         </Svg>
     );
 }
+
+export function IconShield(props) {
+    return (
+        <Svg {...props}>
+            <path d="M12 3 5 6v5.5c0 4.2 2.9 7.8 7 9.5 4.1-1.7 7-5.3 7-9.5V6l-7-3Z" />
+            <path d="m9 12 2 2 4-4" />
+        </Svg>
+    );
+}
+
+export function IconKey(props) {
+    return (
+        <Svg {...props}>
+            <circle cx="8" cy="14" r="3.2" />
+            <path d="m10.4 11.6 7-7" />
+            <path d="m15 5.5 2.2 2.2" />
+            <path d="m17.6 3.6 2.4 2.4" />
+        </Svg>
+    );
+}
 export function IconMail(props) {
     return (
         <Svg {...props}>

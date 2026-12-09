@@ -1,6 +1,6 @@
 {
   "name": "xuanjian-monitor",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "北域工作台 · 服务器统一监控面板（主控）",
   "main": "src/index.js",
   "type": "commonjs",

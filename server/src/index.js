@@ -132,6 +132,8 @@ if (fs.existsSync(WEB_DIR)) {
 /* ---------------- API ---------------- */
 
 app.use('/api/agent', agentRoutes);
+app.use('/api', require('./routes/terminal'));
+app.use('/api', require('./routes/sshmanage'));
 app.use('/api', apiRoutes);
 
 /* ---------------- SPA 兜底 ---------------- */
@@ -177,6 +179,12 @@ function startJobs() {
     setInterval(() => {
         try {
             cleanupSessions();
+            try {
+                const t = require('./routes/terminal').cleanupTerminals();
+                if (t.closed || t.purged) console.log(`[job] 终端回收：关闭 ${t.closed} 个空闲会话，清理输出 ${t.purged} 条`);
+            } catch (e) {
+                console.error('[job] 终端回收失败：', e.message);
+            }
 
             const retentionDays = Math.max(Number(getSetting('metric.retentionDays') || 30), 1);
             const cutoff = Date.now() - retentionDays * 86400000;

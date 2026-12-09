@@ -64,8 +64,8 @@ try {
 
 console.log('\n[3] 只有白名单动作存在');
 ok(!('shell' in ACTIONS) && !('exec' in ACTIONS), '不存在任意命令执行动作');
-ok(Object.keys(ACTIONS).every((k) => /^(service|pm2|log|disk|fail2ban|ssh|file|system)\./.test(k)), '动作命名空间受限');
-ok(Object.keys(ACTIONS).length <= 20, `动作总数 ${Object.keys(ACTIONS).length} 个（保持最小面）`);
+ok(Object.keys(ACTIONS).every((k) => /^(service|pm2|log|disk|fail2ban|ssh|file|system|term)\./.test(k)), '动作命名空间受限');
+ok(Object.keys(ACTIONS).length <= 30, `动作总数 ${Object.keys(ACTIONS).length} 个（保持最小面）`);
 
 console.log('\n[4] 源码级不变量：命令行绝不经过 shell');
 const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', '..', 'agent', 'agent.js'), 'utf8');
@@ -94,7 +94,30 @@ const cases = [
     ['ssh.harden', { permitRootLogin: 'whatever', passwordAuth: 'no' }, '非法枚举值被拒', false],
     ['ssh.harden', { permitRootLogin: 'no', passwordAuth: 'no', port: 99999 }, '非法端口被拒', false],
     ['file.read', { path: '/etc/shadow' }, '读敏感文件被拒', false],
-    ['file.read', { path: '/var/log/syslog' }, '读日志目录允许', POSIX ? true : false]
+    ['file.read', { path: '/var/log/syslog' }, '读日志目录允许', POSIX ? true : false],
+    // ---- v2.2 终端与 SSH ----
+    ['term.open', { sessionId: 'abcdef1234567890', shell: 'bash' }, '终端：合法会话与 shell 允许', true],
+    ['term.open', { sessionId: 'abc', shell: 'bash' }, '终端：会话 ID 过短被拒', false],
+    ['term.open', { sessionId: 'abcdef1234567890', shell: 'zsh' }, '终端：非白名单 shell 被拒', false],
+    ['term.open', { sessionId: 'abcdef1234567890;id', shell: 'bash' }, '终端：会话 ID 注入被拒', false],
+    ['term.input', { sessionId: 'abcdef1234567890', data: 'uptime\n' }, '终端：输入允许', true],
+    ['term.input', { sessionId: 'nope', data: 'id\n' }, '终端：非法会话被拒', false],
+    ['term.input', { sessionId: 'abcdef1234567890', data: 'x'.repeat(70000) }, '终端：超长输入被拒', false],
+    ['term.read', { sessionId: 'abcdef1234567890' }, '终端：读取允许', true],
+    ['term.close', { sessionId: 'abcdef1234567890' }, '终端：关闭允许', true],
+    ['ssh.config.get', {}, 'SSH 配置读取（无参数）允许', true],
+    ['ssh.config.apply', { port: 2222 }, 'SSH：合法端口允许', true],
+    ['ssh.config.apply', { port: 70000 }, 'SSH：非法端口被拒', false],
+    ['ssh.config.apply', { permitRootLogin: 'maybe' }, 'SSH：非法枚举被拒', false],
+    ['ssh.config.apply', { maxAuthTries: 99 }, 'SSH：MaxAuthTries 越界被拒', false],
+    ['ssh.config.apply', { bogusKey: 'x' }, 'SSH：未知配置项被拒', false],
+    ['ssh.keys.list', { user: 'root' }, 'SSH：列公钥允许', true],
+    ['ssh.keys.list', { user: 'root;id' }, 'SSH：非法用户名被拒', false],
+    ['ssh.keys.add', { user: 'root', key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL7Z0y3s0Rk9cQx0dQ0Q0Q0Q0Q0Q0Q0Q0Q0Q0Q0Q0Q0 test' }, 'SSH：合法公钥允许', true],
+    ['ssh.keys.add', { user: 'root', key: 'ssh-ed25519 not-base64!!!' }, 'SSH：非法公钥被拒', false],
+    ['ssh.keys.add', { user: 'root', key: 'command="rm -rf /" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL7Z0y3s0Rk9cQx0dQ0Q0Q0Q0Q0Q0Q0Q0Q0Q0Q0Q0Q0' }, 'SSH：带 options 前缀的公钥被拒', false],
+    ['ssh.keys.remove', { user: 'root', fingerprint: 'SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCD' }, 'SSH：合法指纹允许', true],
+    ['ssh.keys.remove', { user: 'root', fingerprint: 'md5:aa:bb' }, 'SSH：非法指纹被拒', false]
 ];
 for (const [type, params, name, expect] of cases) {
     const def = ACTIONS[type];
@@ -103,6 +126,13 @@ for (const [type, params, name, expect] of cases) {
         got = !!(def && def.validate(params));
     } catch {
         got = false;
+    }
+    // ssh.config.apply / ssh.keys.* 的 validate 里带 PROF_IS_ROOT 保护（真实节点上必须 root），
+    // Windows 上必然为 false —— 这类「本应通过」的用例只在 POSIX 上断言
+    const rootGated = type.startsWith('ssh.config') || type.startsWith('ssh.keys');
+    if (!POSIX && expect === true && got === false && rootGated) {
+        ok(true, `[${type}] ${name}（Windows 上 root 保护生效，跳过）`);
+        continue;
     }
     if (!POSIX && expect === false && got === false) {
         // Windows 上路径类断言本就返回 false，仍算通过

@@ -221,6 +221,34 @@ CREATE TABLE IF NOT EXISTS storage_ops (
 CREATE INDEX IF NOT EXISTS idx_storage_ops_created ON storage_ops(created_at DESC);
 `);
         }
+    },
+    {
+        version: 5,
+        name: 'terminal-sessions',
+        up(db) {
+            db.exec(`
+CREATE TABLE IF NOT EXISTS terminals (
+  id TEXT PRIMARY KEY,
+  server_id INTEGER NOT NULL,
+  shell TEXT NOT NULL DEFAULT 'bash',
+  status TEXT NOT NULL DEFAULT 'open',
+  created_by TEXT,
+  created_at INTEGER,
+  last_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_terminals_server ON terminals(server_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS terminal_chunks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  terminal_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  stream TEXT NOT NULL DEFAULT 'out',
+  data TEXT NOT NULL,
+  created_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_terminal_chunks ON terminal_chunks(terminal_id, seq);
+`);
+        }
     }
 ];
 

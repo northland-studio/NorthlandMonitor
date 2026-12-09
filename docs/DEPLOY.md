@@ -178,3 +178,36 @@ cd /opt/northland-monitor/server && npm install --omit=dev && npm test
 systemctl restart northland-monitor
 ```
 
+## 11. v2.2.0 升级清单（节点终端 + SSH 管理）
+
+主控与 Agent 必须**一起升级**：新的终端/SSH 页面依赖 Agent 2.2.0 才有的 9 个动作，老 Agent 会报「节点不支持该动作 / 执行失败」。
+
+```bash
+# 1) 主控：备份数据库（schema 会从 v4 升到 v5，新增 terminals / terminal_chunks 两表）
+cd /opt/northland-monitor/server
+sqlite3 data/monitor.db ".backup 'data/backup-$(date +%F-%H%M).db'"
+
+# 2) 主控：更新代码 + 前端产物 + 依赖，跑自检（61 项注入回归 + 57 项 API 冒烟）
+npm install --omit=dev
+npm test
+node --check src/index.js
+systemctl restart northland-monitor
+curl -s http://127.0.0.1:3004/api/health
+
+# 3) 每个节点：覆盖 Agent 后重启（新 Agent 会重新注册一次，节点 ID 与历史指标保留）
+curl -fsSL http://143.20.156.16:8080/install/agent.js -o /opt/xuanjian-agent/agent.js.new
+node --check /opt/xuanjian-agent/agent.js.new && mv /opt/xuanjian-agent/agent.js.new /opt/xuanjian-agent/agent.js
+systemctl restart xuanjian-agent
+sleep 3 && tail -n 3 /var/log/xuanjian-agent.log
+```
+
+升级后抽查：
+
+```bash
+grep -c 'VERSION = .2.2.0.' /opt/xuanjian-agent/agent.js   # → 1
+# 面板「节点终端」连上去执行 uptime；「SSH 管理」读取 sshd -T 生效配置
+```
+
+注意：SSH 相关动作要求 **Agent 以 root 运行**（`systemctl show xuanjian-agent -p User` 为空即 root）；
+非 root 时 `ssh.config.apply` / `ssh.keys.*` 会直接被 Agent 拒绝，终端不受影响。
+

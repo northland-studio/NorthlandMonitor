@@ -75,14 +75,48 @@ export default function Settings({ toast, session }) {
         load().catch((e) => toast(e.message, 'bad'));
     }, [load, toast]);
 
+    /**
+     * 每个字段的「已改未保存」状态。
+     * 2.1 之前 save() 只提交本 tab 的键，然后 await load() 整体重取覆盖 state，
+     * 导致别的 tab 里刚改的内容被静默丢弃 —— 用户看到的「改了又变回默认值」就是这个。
+     * 现在：只提交 dirty 键，写回后只合并写回的键，其他未保存的输入保持不动。
+     */
+    const [dirty, setDirty] = useState({});
+
+    const setField = (key, value) => {
+        setSettings((prev) => ({ ...prev, [key]: value }));
+        setDirty((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+    };
+
+    const dirtyCount = Object.keys(dirty).length;
+
+    const discardAll = async () => {
+        setDirty({});
+        await load();
+        toast('已还原为已保存的值', 'ok');
+    };
+
     const save = async (keys) => {
+        const list = (keys && keys.length ? keys : Object.keys(dirty)).filter((k) => dirty[k]);
+        if (!list.length) {
+            toast('没有需要保存的改动', 'warn');
+            return;
+        }
         setBusy(true);
         try {
             const patch = {};
-            for (const k of keys) patch[k] = settings[k];
-            await api.put('/api/settings', { settings: patch });
-            toast('已保存', 'ok');
-            await load();
+            for (const k of list) patch[k] = settings[k] ?? '';
+            const r = await api.put('/api/settings', { settings: patch });
+            setDirty((prev) => {
+                const next = { ...prev };
+                for (const k of list) delete next[k];
+                return next;
+            });
+            // 只合并写回的键；不要整体 load()，否则会把其他 tab 未保存的输入冲掉
+            setSettings((prev) => ({ ...prev, ...patch }));
+            const skipped = (r && r.skipped) || [];
+            const written = (r && r.written) || list;
+            toast(skipped.length ? `已保存 ${written.length} 项，跳过 ${skipped.join('、')}` : `已保存 ${written.length} 项`, 'ok');
         } catch (e) {
             toast(e.message, 'bad');
         } finally {
@@ -136,6 +170,24 @@ export default function Settings({ toast, session }) {
                 </div>
             </div>
 
+            {isAdmin && dirtyCount > 0 && (
+                <div className="card dirty-bar">
+                    <div className="row" style={{ alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                        <span>
+                            有 <b>{dirtyCount}</b> 项改动还没保存（切换标签不会丢，但离开页面会丢）
+                        </span>
+                        <div className="row">
+                            <button className="btn btn-sm" disabled={busy} onClick={discardAll}>
+                                还原
+                            </button>
+                            <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => save()}>
+                                保存全部改动
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {tab === 'alerts' && (
                 <div className="card">
                     <div className="card-head">
@@ -153,7 +205,7 @@ export default function Settings({ toast, session }) {
                                     placeholder={ph}
                                     value={settings[key] ?? ''}
                                     disabled={!isAdmin}
-                                    onChange={(e) => setSettings({ ...settings, [key]: e.target.value })}
+                                    onChange={(e) => setField(key, e.target.value)}
                                 />
                             </div>
                         ))}
@@ -180,7 +232,7 @@ export default function Settings({ toast, session }) {
                                     placeholder={ph}
                                     value={settings[key] ?? ''}
                                     disabled={!isAdmin}
-                                    onChange={(e) => setSettings({ ...settings, [key]: e.target.value })}
+                                    onChange={(e) => setField(key, e.target.value)}
                                 />
                             </div>
                         ))}
@@ -254,7 +306,7 @@ export default function Settings({ toast, session }) {
                                     placeholder={ph}
                                     value={settings[key] ?? ''}
                                     disabled={!isAdmin}
-                                    onChange={(e) => setSettings({ ...settings, [key]: e.target.value })}
+                                    onChange={(e) => setField(key, e.target.value)}
                                 />
                             </div>
                         ))}
@@ -338,19 +390,24 @@ export default function Settings({ toast, session }) {
                                 className="btn btn-primary btn-sm"
                                 disabled={busy || !isAdmin}
                                 onClick={async () => {
+                                    const patch = {
+                                        'report.enabled': settings['report.enabled'] ?? '1',
+                                        'report.frequency': settings['report.frequency'] ?? 'daily',
+                                        'report.hour': settings['report.hour'] ?? '9',
+                                        'report.weekday': settings['report.weekday'] ?? '1',
+                                        'report.recipients': [...(reportRecipients || []), ...splitEmails(extraRecipients)].join(',')
+                                    };
                                     setBusy(true);
                                     try {
-                                        await api.put('/api/settings', {
-                                            settings: {
-                                                'report.enabled': settings['report.enabled'] ?? '1',
-                                                'report.frequency': settings['report.frequency'] ?? 'daily',
-                                                'report.hour': settings['report.hour'] ?? '9',
-                                                'report.weekday': settings['report.weekday'] ?? '1',
-                                                'report.recipients': [...(reportRecipients || []), ...splitEmails(extraRecipients)].join(',')
-                                            }
+                                        await api.put('/api/settings', { settings: patch });
+                                        // 只合并本次提交的键，不整体重取，避免冲掉其他 tab 未保存的输入
+                                        setSettings((prev) => ({ ...prev, ...patch }));
+                                        setDirty((prev) => {
+                                            const next = { ...prev };
+                                            for (const k of Object.keys(patch)) delete next[k];
+                                            return next;
                                         });
                                         toast('报告设置已保存', 'ok');
-                                        await load();
                                     } catch (e) {
                                         toast(e.message, 'bad');
                                     } finally {
@@ -384,7 +441,7 @@ export default function Settings({ toast, session }) {
                                 className="select"
                                 value={settings['report.enabled'] ?? '1'}
                                 disabled={!isAdmin}
-                                onChange={(e) => setSettings({ ...settings, 'report.enabled': e.target.value })}
+                                onChange={(e) => setField('report.enabled', e.target.value)}
                             >
                                 <option value="1">启用</option>
                                 <option value="0">关闭</option>
@@ -396,7 +453,7 @@ export default function Settings({ toast, session }) {
                                 className="select"
                                 value={settings['report.frequency'] ?? 'daily'}
                                 disabled={!isAdmin}
-                                onChange={(e) => setSettings({ ...settings, 'report.frequency': e.target.value })}
+                                onChange={(e) => setField('report.frequency', e.target.value)}
                             >
                                 <option value="daily">每天（日报 · 近 24 小时）</option>
                                 <option value="weekly">每周（周报 · 近 7 天）</option>
@@ -409,7 +466,7 @@ export default function Settings({ toast, session }) {
                                     className="select"
                                     value={settings['report.weekday'] ?? '1'}
                                     disabled={!isAdmin}
-                                    onChange={(e) => setSettings({ ...settings, 'report.weekday': e.target.value })}
+                                    onChange={(e) => setField('report.weekday', e.target.value)}
                                 >
                                     {[
                                         ['1', '周一'],
@@ -433,7 +490,7 @@ export default function Settings({ toast, session }) {
                                 className="select"
                                 value={settings['report.hour'] ?? '9'}
                                 disabled={!isAdmin}
-                                onChange={(e) => setSettings({ ...settings, 'report.hour': e.target.value })}
+                                onChange={(e) => setField('report.hour', e.target.value)}
                             >
                                 {Array.from({ length: 24 }, (_, i) => (
                                     <option key={i} value={String(i)}>
@@ -461,6 +518,7 @@ export default function Settings({ toast, session }) {
                                                     if (e.target.checked) cur.add(o.email);
                                                     else cur.delete(o.email);
                                                     setReportRecipients([...cur]);
+                                                    setDirty((prev) => ({ ...prev, 'report.recipients': true }));
                                                 }}
                                             />
                                             <span className="recipient-name">{o.name || o.email.split('@')[0]}</span>
@@ -476,7 +534,10 @@ export default function Settings({ toast, session }) {
                                     placeholder="额外收件人，多个用英文逗号分隔（可留空）"
                                     value={extraRecipients}
                                     disabled={!isAdmin}
-                                    onChange={(e) => setExtraRecipients(e.target.value)}
+                                    onChange={(e) => {
+                                        setExtraRecipients(e.target.value);
+                                        setDirty((prev) => ({ ...prev, 'report.recipients': true }));
+                                    }}
                                 />
                             </div>
                         </div>

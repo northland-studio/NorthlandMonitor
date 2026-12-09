@@ -6,6 +6,7 @@ import './styles/brand.css';
 import './styles/polish.css';
 import './styles/sidebar.css';
 import './styles/files.css';
+import './styles/console.css';
 
 createRoot(document.getElementById('root')).render(<App />);
 

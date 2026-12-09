@@ -24,12 +24,13 @@ const path = require('node:path');
 const os = require('node:os');
 const https = require('node:https');
 const http = require('node:http');
-const { execFile } = require('node:child_process');
+const crypto = require('node:crypto');
+const { execFile, spawn } = require('node:child_process');
 
 const CONFIG_PATH = process.env.AGENT_CONFIG || '/etc/xuanjian-agent/config.json';
 const STATE_PATH = process.env.AGENT_STATE || path.join(path.dirname(CONFIG_PATH), 'state.json');
 const DATA_DIR = process.env.AGENT_DATA_DIR || path.join(path.dirname(CONFIG_PATH), 'data');
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const LOG_PATH = process.env.AGENT_LOG || '/var/log/xuanjian-agent.log';
 
 /* ---------------- 基础工具 ---------------- */
@@ -703,6 +704,497 @@ async function fail2banJail(p) {
     };
 }
 
+/* ---------------- 远程终端（无 PTY，行级交互） ---------------- */
+
+/**
+ * 设计取舍：
+ *  - 不引入 node-pty（保持零依赖、单文件分发），因此开的是「行级」伪终端：
+ *    面板把整行命令写进 stdin，Agent 收集一段时间内的 stdout/stderr 回传
+ *  - 不拼接任何 shell 字符串：spawn(bin, ['-i']) 参数固定，命令走 stdin
+ *  - 会话只存在于 Agent 内存，最多 5 个，空闲 30 分钟自动关闭
+ *  - 输出环形缓冲保留最近 128KB，回传后立即清空（避免重复）
+ */
+const PROMPT_MARK = '__XJ_PROMPT__';
+const SESSION_ID_RE = /^[a-f0-9]{8,64}$/;
+const TERM_SHELLS = new Set(['bash', 'sh']);
+const TERM_LIMIT = 5;
+const TERM_IDLE_MS = 30 * 60 * 1000;
+const TERM_BUF_MAX = 128 * 1024;
+const terminals = new Map();
+
+function termAppend(t, text) {
+    if (!text) return;
+    t.buf += text;
+    if (t.buf.length > TERM_BUF_MAX) t.buf = t.buf.slice(-TERM_BUF_MAX);
+    t.lastAt = Date.now();
+}
+
+function termDrain(t) {
+    const s = t.buf;
+    t.buf = '';
+    return s;
+}
+
+function termSweep() {
+    const now = Date.now();
+    for (const [id, t] of terminals) {
+        if (now - (t.lastAt || now) < TERM_IDLE_MS) continue;
+        try {
+            t.child.kill('SIGKILL');
+        } catch {
+            /* ignore */
+        }
+        terminals.delete(id);
+    }
+    // 超出上限时踢掉最老的
+    while (terminals.size > TERM_LIMIT) {
+        const oldest = [...terminals.entries()].sort((a, b) => (a[1].lastAt || 0) - (b[1].lastAt || 0))[0];
+        if (!oldest) break;
+        try {
+            oldest[1].child.kill('SIGKILL');
+        } catch {
+            /* ignore */
+        }
+        terminals.delete(oldest[0]);
+    }
+}
+
+function termOpen(sessionId, shellName) {
+    if (!SESSION_ID_RE.test(String(sessionId || ''))) return { error: '会话 ID 非法' };
+    const existing = terminals.get(sessionId);
+    if (existing) return { ok: true, reused: true, shell: existing.shell, out: '' };
+
+    const shell = TERM_SHELLS.has(String(shellName || 'bash')) ? String(shellName || 'bash') : 'sh';
+    const bin = fs.existsSync(`/bin/${shell}`) ? `/bin/${shell}` : '/bin/sh';
+    const t = { id: sessionId, shell, buf: '', alive: true, code: null, lastAt: Date.now(), child: null };
+
+    let child;
+    try {
+        child = spawn(bin, ['-i'], {
+            env: {
+                ...process.env,
+                PS1: PROMPT_MARK + ' \\u@\\h:\\w\\$ ',
+                PROMPT_COMMAND: '',
+                HISTFILE: '/dev/null',
+                TERM: 'xterm-256color',
+                LANG: process.env.LANG || 'C.UTF-8'
+            },
+            cwd: process.env.HOME || '/root',
+            stdio: ['pipe', 'pipe', 'pipe']
+        });
+    } catch (e) {
+        return { error: '无法启动 shell：' + (e && e.message ? e.message : String(e)) };
+    }
+    t.child = child;
+    child.stdout.on('data', (d) => termAppend(t, String(d)));
+    child.stderr.on('data', (d) => termAppend(t, String(d)));
+    child.on('error', (e) => {
+        t.alive = false;
+        termAppend(t, `\n[shell 启动失败：${e.message}]`);
+    });
+    child.on('exit', (code, signal) => {
+        t.alive = false;
+        t.code = code;
+        termAppend(t, `\n[进程已退出：code=${code} signal=${signal || '-'}]`);
+    });
+    terminals.set(sessionId, t);
+    termSweep();
+    return { ok: true, shell, out: '', alive: true };
+}
+
+async function termInput(sessionId, data, waitMs) {
+    const t = terminals.get(String(sessionId || ''));
+    if (!t) return { error: '会话不存在（Agent 可能重启过），请关闭后重开终端' };
+    const text = String(data == null ? '' : data).slice(0, 8192);
+    if (!t.alive) return { out: termDrain(t), alive: false, code: t.code, exit: true };
+    try {
+        t.child.stdin.write(text);
+    } catch (e) {
+        return { error: '写入 shell 失败：' + (e && e.message ? e.message : String(e)) };
+    }
+    const ms = Math.min(Math.max(Number(waitMs) || 700, 100), 5000);
+    await sleep(ms);
+    return { out: termDrain(t), alive: t.alive, code: t.code };
+}
+
+async function termRead(sessionId, waitMs) {
+    const t = terminals.get(String(sessionId || ''));
+    if (!t) return { error: '会话不存在（Agent 可能重启过），请关闭后重开终端' };
+    const ms = Math.min(Math.max(Number(waitMs) || 400, 50), 5000);
+    await sleep(ms);
+    return { out: termDrain(t), alive: t.alive, code: t.code };
+}
+
+function termClose(sessionId) {
+    const t = terminals.get(String(sessionId || ''));
+    if (!t) return { ok: true, closed: false };
+    try {
+        t.child.stdin.end();
+        t.child.kill('SIGTERM');
+    } catch {
+        /* ignore */
+    }
+    setTimeout(() => {
+        try {
+            t.child.kill('SIGKILL');
+        } catch {
+            /* ignore */
+        }
+    }, 800).unref?.();
+    terminals.delete(String(sessionId));
+    return { ok: true, closed: true };
+}
+
+/* ---------------- SSH 配置与公钥管理 ---------------- */
+
+const SSH_MAIN = '/etc/ssh/sshd_config';
+const SSH_D_DIR = '/etc/ssh/sshd_config.d';
+const USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
+const KEY_TYPES = new Set([
+    'ssh-ed25519',
+    'ssh-rsa',
+    'ecdsa-sha2-nistp256',
+    'ecdsa-sha2-nistp384',
+    'ecdsa-sha2-nistp521',
+    'sk-ssh-ed25519@openssh.com',
+    'sk-ecdsa-sha2-nistp256@openssh.com'
+]);
+const KEY_LINE_RE = /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) ([A-Za-z0-9+/]{32,2048}={0,3})( [\x20-\x7e]{0,100})?$/;
+
+/** 关注这些 sshd 指令（其余一律不碰） */
+const SSHD_KEYS = [
+    'port',
+    'permitrootlogin',
+    'passwordauthentication',
+    'pubkeyauthentication',
+    'kbdinteractiveauthentication',
+    'maxauthtries',
+    'clientaliveinterval',
+    'x11forwarding'
+];
+
+function sshAvailable() {
+    return fs.existsSync(SSH_MAIN) || fs.existsSync(SSH_D_DIR);
+}
+
+/** 读 sshd -T 的有效配置（sshd -T 需要 root） */
+async function sshEffective() {
+    const r = await run('sshd', ['-T'], { timeout: 15000 });
+    if (!r.ok) return { error: (r.stderr || r.stdout || 'sshd -T 执行失败').slice(0, 2000) };
+    const out = {};
+    for (const line of r.stdout.split('\n')) {
+        const idx = line.indexOf(' ');
+        if (idx < 0) continue;
+        const k = line.slice(0, idx).toLowerCase();
+        if (SSHD_KEYS.includes(k)) out[k] = line.slice(idx + 1).trim();
+    }
+    return out;
+}
+
+/** 读原始配置文件（主配置 + drop-in），只回传可能相关的内容 */
+function sshRawFiles() {
+    const files = [];
+    const push = (p) => {
+        try {
+            const st = fs.statSync(p);
+            if (!st.isFile() || st.size > 262144) return;
+            files.push({ path: p, content: fs.readFileSync(p, 'utf8') });
+        } catch {
+            /* ignore */
+        }
+    };
+    push(SSH_MAIN);
+    try {
+        for (const name of fs.readdirSync(SSH_D_DIR).sort()) {
+            if (!name.endsWith('.conf')) continue;
+            push(path.join(SSH_D_DIR, name));
+        }
+    } catch {
+        /* ignore */
+    }
+    return files;
+}
+
+function sshManagedBlock() {
+    let text = '';
+    try {
+        text = fs.readFileSync(SSH_DROPIN, 'utf8');
+    } catch {
+        return null;
+    }
+    const start = text.indexOf(MATCH_BEGIN);
+    const end = text.indexOf(MATCH_END);
+    if (start < 0 || end <= start) return null;
+    const body = text.slice(start + MATCH_BEGIN.length, end);
+    const out = {};
+    for (const line of body.split('\n')) {
+        const t = line.trim();
+        if (!t || t.startsWith('#')) continue;
+        const idx = t.indexOf(' ');
+        if (idx < 0) continue;
+        out[t.slice(0, idx).toLowerCase()] = t.slice(idx + 1).trim();
+    }
+    return out;
+}
+
+async function sshConfigGet() {
+    if (!sshAvailable()) return { error: '该节点没有 sshd 配置（可能未安装 OpenSSH Server）' };
+    const [effective] = await Promise.all([sshEffective()]);
+    return {
+        ok: true,
+        main: SSH_MAIN,
+        dropin: SSH_DROPIN,
+        managed: sshManagedBlock(),
+        effective,
+        files: sshRawFiles(),
+        isRoot: PROF_IS_ROOT(),
+        rollbackTimer: await out('systemctl', ['is-active', 'northland-ssh-rb.timer'], { timeout: 5000 })
+    };
+}
+
+/**
+ * 应用 sshd 配置（写 northland 托管块 → sshd -t → reload → 起回滚定时器）
+ * 与 ssh.harden 的区别：支持全部关注指令、可只改一项
+ */
+async function sshConfigApply(p) {
+    if (PROFILE.init !== 'systemd') return { error: '当前 init 系统不支持自动回滚（仅 systemd）' };
+    if (!sshAvailable()) return { error: '该节点没有 sshd 配置（可能未安装 OpenSSH Server）' };
+
+    const want = {};
+    const port = Number(p.port || 0);
+    if (port) {
+        if (!(port >= 1 && port <= 65535)) return { error: '端口取值非法' };
+        want.Port = String(port);
+    }
+    if (p.permitRootLogin !== undefined) {
+        const v = String(p.permitRootLogin);
+        if (!['yes', 'no', 'prohibit-password', 'forced-commands-only'].includes(v)) return { error: 'PermitRootLogin 取值非法' };
+        want.PermitRootLogin = v;
+    }
+    for (const [key, allow] of [
+        ['PasswordAuthentication', ['yes', 'no']],
+        ['PubkeyAuthentication', ['yes', 'no']],
+        ['KbdInteractiveAuthentication', ['yes', 'no']],
+        ['X11Forwarding', ['yes', 'no']]
+    ]) {
+        const raw = p[key] !== undefined ? p[key] : p[key.charAt(0).toLowerCase() + key.slice(1)];
+        if (raw === undefined) continue;
+        const v = String(raw);
+        if (!allow.includes(v)) return { error: `${key} 取值非法` };
+        want[key] = v;
+    }
+    if (p.maxAuthTries !== undefined && p.maxAuthTries !== '') {
+        const v = Number(p.maxAuthTries);
+        if (!(v >= 1 && v <= 10)) return { error: 'MaxAuthTries 需在 1-10' };
+        want.MaxAuthTries = String(v);
+    }
+    if (p.clientAliveInterval !== undefined && p.clientAliveInterval !== '') {
+        const v = Number(p.clientAliveInterval);
+        if (!(v >= 0 && v <= 3600)) return { error: 'ClientAliveInterval 需在 0-3600' };
+        want.ClientAliveInterval = String(v);
+    }
+    if (!Object.keys(want).length) return { error: '没有需要修改的指令' };
+
+    ensureDir(STATE_DIR);
+    const backup = path.join(STATE_DIR, 'sshd-dropin.backup');
+    let hadFile = false;
+    try {
+        fs.copyFileSync(SSH_DROPIN, backup);
+        hadFile = true;
+    } catch {
+        hadFile = false;
+    }
+
+    // 与本面板托管块中的既有指令合并（未指定的保留原值）
+    const current = sshManagedBlock() || {};
+    const merged = { ...current };
+    for (const [k, v] of Object.entries(want)) merged[k.toLowerCase()] = v;
+
+    const lines = [MATCH_BEGIN, '# 由监控面板下发，修改请走面板（面板会在限定时间内确认，否则自动回滚）'];
+    for (const k of SSHD_KEYS) {
+        const v = merged[k];
+        if (v === undefined || v === '') continue;
+        const name = k === 'port' ? 'Port' : k.charAt(0).toUpperCase() + k.slice(1);
+        lines.push(`${name} ${v}`);
+    }
+    lines.push(MATCH_END);
+    replaceBlock(SSH_DROPIN, lines.join('\n'));
+
+    const test = await run('sshd', ['-t'], { timeout: 15000 });
+    if (!test.ok) {
+        if (hadFile) fs.copyFileSync(backup, SSH_DROPIN);
+        else fs.rmSync(SSH_DROPIN, { force: true });
+        return { error: 'sshd 配置校验失败，已自动回滚', detail: (test.stderr || test.stdout || '').slice(0, 4000) };
+    }
+
+    const minutes = Math.min(Math.max(Number(p.rollbackMinutes) || 10, 1), 60);
+    const rbScript = path.join(STATE_DIR, 'ssh-rollback.sh');
+    const restore = hadFile ? `cp -p '${backup}' '${SSH_DROPIN}'` : `rm -f '${SSH_DROPIN}'`;
+    fs.writeFileSync(rbScript, `#!/bin/sh\n# 自动回滚（未在面板确认时触发）\n${restore}\nsystemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true\n`, {
+        mode: 0o700
+    });
+
+    await run('systemctl', ['stop', 'northland-ssh-rb.timer'], { timeout: 5000 });
+    await run('systemctl', ['reset-failed', 'northland-ssh-rb.service'], { timeout: 5000 });
+    const timer = await run(
+        'systemd-run',
+        ['--on-active', `${minutes}min`, '--unit', 'northland-ssh-rb', '--collect', '/bin/sh', rbScript],
+        { timeout: 15000 }
+    );
+
+    const reload = await run('systemctl', ['reload', 'ssh'], { timeout: 20000 });
+    const reloadOk = reload.ok ? reload : await run('systemctl', ['reload', 'sshd'], { timeout: 20000 });
+
+    return {
+        ok: true,
+        applied: merged,
+        managedFile: SSH_DROPIN,
+        reloaded: reloadOk.ok,
+        rollbackMinutes: minutes,
+        rollbackArmed: timer.ok,
+        note: timer.ok
+            ? `${minutes} 分钟内未在面板点「确认生效」将自动回滚`
+            : `回滚定时器创建失败（${(timer.stderr || timer.stdout || '').slice(0, 200)}），请自行确认配置`
+    };
+}
+
+/** 解析 /etc/passwd 取用户 home（不存在返回 null） */
+function userHome(user) {
+    const name = String(user || 'root');
+    if (!USER_RE.test(name)) return null;
+    try {
+        for (const line of fs.readFileSync('/etc/passwd', 'utf8').split('\n')) {
+            const f = line.split(':');
+            if (f.length < 7 || f[0] !== name) continue;
+            const home = f[5];
+            if (!home.startsWith('/') || home.includes('..')) return null;
+            return home;
+        }
+    } catch {
+        return null;
+    }
+    return null;
+}
+
+function keyFingerprint(type, blob) {
+    const h = crypto.createHash('sha256').update(Buffer.from(blob, 'base64')).digest('base64').replace(/=+$/, '');
+    return `SHA256:${h}`;
+}
+
+function authorizedKeysPath(user) {
+    const home = userHome(user);
+    if (!home) return null;
+    return path.join(home, '.ssh', 'authorized_keys');
+}
+
+function readKeysFile(file) {
+    let text = '';
+    try {
+        text = fs.readFileSync(file, 'utf8');
+    } catch {
+        return [];
+    }
+    const rows = [];
+    for (const line of text.split('\n')) {
+        const t = line.trim();
+        if (!t || t.startsWith('#')) continue;
+        const m = KEY_LINE_RE.exec(t);
+        if (!m) {
+            rows.push({ type: 'unknown', fingerprint: '', comment: t.slice(0, 100), raw: t, valid: false });
+            continue;
+        }
+        rows.push({
+            type: m[1],
+            fingerprint: keyFingerprint(m[1], m[2]),
+            comment: (m[3] || '').trim().slice(0, 100),
+            raw: t.slice(0, 600),
+            valid: true
+        });
+    }
+    return rows;
+}
+
+async function sshKeysList(p) {
+    const user = String(p.user || 'root');
+    const file = authorizedKeysPath(user);
+    if (!file) return { error: `用户 ${user} 不存在` };
+    const keys = readKeysFile(file);
+    return { ok: true, user, path: file, keys, exists: fs.existsSync(file) };
+}
+
+async function sshKeysAdd(p) {
+    const user = String(p.user || 'root');
+    const file = authorizedKeysPath(user);
+    if (!file) return { error: `用户 ${user} 不存在` };
+    const raw = String(p.key || '').trim().replace(/\s+/g, ' ');
+    const m = KEY_LINE_RE.exec(raw);
+    if (!m) return { error: '公钥格式不合法（需为 ssh-ed25519 / ssh-rsa / ecdsa 单行公钥）' };
+    const type = m[1];
+    if (!KEY_TYPES.has(type)) return { error: '不支持的密钥类型' };
+    const comment = String(p.comment || m[3] || 'northland-panel').replace(/[^\x20-\x7e]/g, '').slice(0, 60);
+    const line = `${type} ${m[2]}${comment ? ' ' + comment : ''}`;
+    const fp = keyFingerprint(type, m[2]);
+
+    const dir = path.dirname(file);
+    ensureDir(dir);
+    try {
+        fs.chmodSync(dir, 0o700);
+    } catch {
+        /* ignore */
+    }
+    const existing = readKeysFile(file);
+    if (existing.some((k) => k.fingerprint && k.fingerprint === fp)) {
+        return { ok: true, duplicate: true, fingerprint: fp, note: '该公钥已存在，未重复写入' };
+    }
+    const prev = (() => {
+        try {
+            const t = fs.readFileSync(file, 'utf8');
+            return t.endsWith('\n') || t === '' ? t : t + '\n';
+        } catch {
+            return '';
+        }
+    })();
+    fs.writeFileSync(file, prev + line + '\n', { mode: 0o600 });
+    try {
+        fs.chmodSync(file, 0o600);
+    } catch {
+        /* ignore */
+    }
+    return { ok: true, fingerprint: fp, path: file, key: line };
+}
+
+async function sshKeysRemove(p) {
+    const user = String(p.user || 'root');
+    const file = authorizedKeysPath(user);
+    if (!file) return { error: `用户 ${user} 不存在` };
+    const fp = String(p.fingerprint || '').trim();
+    if (!/^SHA256:[A-Za-z0-9+/]{20,64}$/.test(fp)) return { error: '指纹格式不合法' };
+    let text = '';
+    try {
+        text = fs.readFileSync(file, 'utf8');
+    } catch {
+        return { error: '该用户没有 authorized_keys 文件' };
+    }
+    const keep = [];
+    let removed = 0;
+    for (const line of text.split('\n')) {
+        const t = line.trim();
+        if (!t || t.startsWith('#')) {
+            if (t) keep.push(line);
+            continue;
+        }
+        const m = KEY_LINE_RE.exec(t);
+        if (m && keyFingerprint(m[1], m[2]) === fp) {
+            removed++;
+            continue;
+        }
+        keep.push(line);
+    }
+    if (!removed) return { error: '未找到该指纹对应的公钥' };
+    fs.writeFileSync(file, keep.join('\n').replace(/\n{3,}/g, '\n\n'), { mode: 0o600 });
+    return { ok: true, removed, path: file };
+}
+
 /* ---------------- 动作表 ---------------- */
 
 const ACTIONS = {
@@ -928,6 +1420,60 @@ const ACTIONS = {
                 .join('\n')
                 .slice(0, 20000);
         }
+    },
+
+    /* ---------- 远程终端（管理员专用，参数严格校验） ---------- */
+    'term.open': {
+        validate: (p) => SESSION_ID_RE.test(String(p.sessionId || '')) && TERM_SHELLS.has(String(p.shell || 'bash')),
+        run: async (p) => JSON.stringify(termOpen(String(p.sessionId), String(p.shell || 'bash')))
+    },
+    'term.input': {
+        validate: (p) => SESSION_ID_RE.test(String(p.sessionId || '')) && typeof p.data === 'string' && p.data.length <= 8192,
+        run: async (p) => JSON.stringify(await termInput(String(p.sessionId), p.data, p.waitMs))
+    },
+    'term.read': {
+        validate: (p) => SESSION_ID_RE.test(String(p.sessionId || '')),
+        run: async (p) => JSON.stringify(await termRead(String(p.sessionId), p.waitMs))
+    },
+    'term.close': {
+        validate: (p) => SESSION_ID_RE.test(String(p.sessionId || '')),
+        run: async (p) => JSON.stringify(termClose(String(p.sessionId)))
+    },
+
+    /* ---------- SSH 配置与公钥 ---------- */
+    'ssh.config.get': {
+        validate: () => true,
+        run: async () => JSON.stringify(await sshConfigGet())
+    },
+    'ssh.config.apply': {
+        validate: (p) => {
+            if (!PROF_IS_ROOT()) return false;
+            if (p.port !== undefined && p.port !== '' && !(Number(p.port) >= 1 && Number(p.port) <= 65535)) return false;
+            const enumOk = (v, allow) => v === undefined || allow.includes(String(v));
+            if (!enumOk(p.permitRootLogin, ['yes', 'no', 'prohibit-password', 'forced-commands-only'])) return false;
+            if (!enumOk(p.PasswordAuthentication, ['yes', 'no'])) return false;
+            if (!enumOk(p.PubkeyAuthentication, ['yes', 'no'])) return false;
+            if (!enumOk(p.KbdInteractiveAuthentication, ['yes', 'no'])) return false;
+            if (!enumOk(p.X11Forwarding, ['yes', 'no'])) return false;
+            if (p.maxAuthTries !== undefined && p.maxAuthTries !== '' && !(Number(p.maxAuthTries) >= 1 && Number(p.maxAuthTries) <= 10)) return false;
+            if (p.clientAliveInterval !== undefined && p.clientAliveInterval !== '' && !(Number(p.clientAliveInterval) >= 0 && Number(p.clientAliveInterval) <= 3600)) return false;
+            return true;
+        },
+        run: async (p) => JSON.stringify(await sshConfigApply(p))
+    },
+    'ssh.keys.list': {
+        validate: (p) => USER_RE.test(String(p.user || 'root')),
+        run: async (p) => JSON.stringify(await sshKeysList(p))
+    },
+    'ssh.keys.add': {
+        validate: (p) =>
+            PROF_IS_ROOT() && USER_RE.test(String(p.user || 'root')) && KEY_LINE_RE.test(String(p.key || '').trim().replace(/\s+/g, ' ')),
+        run: async (p) => JSON.stringify(await sshKeysAdd(p))
+    },
+    'ssh.keys.remove': {
+        validate: (p) =>
+            PROF_IS_ROOT() && USER_RE.test(String(p.user || 'root')) && /^SHA256:[A-Za-z0-9+/]{20,64}$/.test(String(p.fingerprint || '')),
+        run: async (p) => JSON.stringify(await sshKeysRemove(p))
     }
 };
 
@@ -1081,5 +1627,20 @@ if (require.main === module) {
     main();
 } else {
     // 被测试脚本 require 时只导出内部函数，不启动主循环
-    module.exports = { ACTIONS, safeUnit, safeFilePath, tailFile, run, isBinary, netAddresses, detectProfile, VERSION };
+    module.exports = {
+        ACTIONS,
+        safeUnit,
+        safeFilePath,
+        tailFile,
+        run,
+        isBinary,
+        netAddresses,
+        detectProfile,
+        VERSION,
+        KEY_LINE_RE,
+        SESSION_ID_RE,
+        USER_RE,
+        keyFingerprint,
+        readKeysFile
+    };
 }
