@@ -1448,6 +1448,10 @@ const ACTIONS = {
     'ssh.config.apply': {
         validate: (p) => {
             if (!PROF_IS_ROOT()) return false;
+            // 只接受白名单键：任何未知字段直接拒绝，杜绝以后放宽成通用写配置
+            const allowed = new Set(['port', 'permitRootLogin', 'PasswordAuthentication', 'PubkeyAuthentication', 'KbdInteractiveAuthentication', 'X11Forwarding', 'maxAuthTries', 'clientAliveInterval']);
+            for (const k of Object.keys(p || {})) if (!allowed.has(k)) return false;
+            if (!Object.keys(p || {}).length) return false;
             if (p.port !== undefined && p.port !== '' && !(Number(p.port) >= 1 && Number(p.port) <= 65535)) return false;
             const enumOk = (v, allow) => v === undefined || allow.includes(String(v));
             if (!enumOk(p.permitRootLogin, ['yes', 'no', 'prohibit-password', 'forced-commands-only'])) return false;
