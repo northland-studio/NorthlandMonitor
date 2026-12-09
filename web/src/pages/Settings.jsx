@@ -13,13 +13,32 @@ const ALERT_FIELDS = [
     ['metric.reportIntervalMs', '采集间隔（毫秒）', '10000']
 ];
 
+const STORAGE_FIELDS = [
+    ['qiniu.ak', '七牛 AccessKey（子账号）', '从控制台密钥管理获取'],
+    ['qiniu.sk', '七牛 SecretKey（子账号）', '******'],
+    ['qiniu.domain', '加速域名', 'cdn.example.com'],
+    ['qiniu.bucketPrefix', '桶名前缀过滤（可选）', 'northland-']
+];
+
 const SMTP_FIELDS = [
     ['smtp.host', 'SMTP 主机', 'smtp.exmail.qq.com'],
     ['smtp.port', 'SMTP 端口', '465'],
-    ['smtp.user', 'SMTP 账号', ''],
-    ['smtp.pass', 'SMTP 密码', '******'],
-    ['notify.emails', '告警收件人（逗号分隔）', '']
+    ['smtp.user', 'SMTP 账号（发件邮箱）', 'northland@xuanjian.top'],
+    ['smtp.pass', 'SMTP 密码 / 授权码', '******'],
+    ['smtp.from', '发件人显示名', '北域监控'],
+    ['notify.emails', '告警收件人（逗号 / 分号分隔）', '']
 ];
+
+/**
+ * 邮箱串按逗号、分号、空白切分。
+ * 注意：2.0 这里误写成 /[,;\\s]+/（两个反斜杠 = 字面反斜杠 + 字母 s），
+ * 会把含字母 s 的地址切坏（studio@x.com → "tudio@x.com"），这里已修正。
+ */
+const splitEmails = (raw) =>
+    String(raw || '')
+        .split(/[,;\s]+/)
+        .map((x) => x.trim())
+        .filter((x) => x.includes('@'));
 
 export default function Settings({ toast, session }) {
     const [settings, setSettings] = useState({});
@@ -30,15 +49,21 @@ export default function Settings({ toast, session }) {
     const [newOp, setNewOp] = useState({ email: '', name: '', level: 1 });
     const [reportRecipients, setReportRecipients] = useState([]);
     const [extraRecipients, setExtraRecipients] = useState('');
+    const [mailStatus, setMailStatus] = useState(null);
+    const [testTo, setTestTo] = useState('');
+    const [testing, setTesting] = useState(false);
 
     const load = useCallback(async () => {
-        const [s, o, a] = await Promise.all([api.get('/api/settings'), api.get('/api/operators'), api.get('/api/audit?limit=100')]);
+        const [s, o, a, m] = await Promise.all([
+            api.get('/api/settings'),
+            api.get('/api/operators'),
+            api.get('/api/audit?limit=100'),
+            api.get('/api/mail/status').catch(() => null)
+        ]);
+        setMailStatus(m);
         const st = s.settings || {};
         setSettings(st);
-        const saved = String(st['report.recipients'] || '')
-            .split(/[,;\\s]+/)
-            .map((x) => x.trim())
-            .filter(Boolean);
+        const saved = splitEmails(st['report.recipients']);
         const known = new Set((o.operators || []).map((x) => x.email));
         setReportRecipients(saved.filter((e) => known.has(e)));
         setExtraRecipients(saved.filter((e) => !known.has(e)).join(','));
@@ -100,6 +125,7 @@ export default function Settings({ toast, session }) {
                         ['alerts', '告警与采集'],
                         ['smtp', '邮件通知'],
                         ['report', '定时日报'],
+                        ['storage', '对象存储'],
                         ['operators', '运维人员'],
                         ['audit', '审计日志']
                     ].map(([k, label]) => (
@@ -161,6 +187,84 @@ export default function Settings({ toast, session }) {
                     </div>
                     <p className="mono" style={{ marginTop: 10 }}>
                         密码保存后显示为 ******，留空不修改。当前邮件通道与官网站点共用企业邮账号。
+                    </p>
+
+                    <div className="card" style={{ marginTop: 14, background: 'transparent', border: '1px dashed var(--line, #2a2f3a)' }}>
+                        <div className="card-head">
+                            <div className="card-title">通道状态</div>
+                            <span className={`pill ${mailStatus?.ready ? 'is-online' : 'is-offline'}`}>
+                                {mailStatus?.ready ? '配置完整' : '配置不完整'}
+                            </span>
+                        </div>
+                        {mailStatus?.missing?.length > 0 && (
+                            <p className="mono" style={{ color: 'var(--warn, #e5a50a)' }}>
+                                缺少：{mailStatus.missing.join('、')} —— 补齐后告警与日报才能发出
+                            </p>
+                        )}
+                        <p className="mono">
+                            生效配置：{mailStatus?.host || '(空)'}:{mailStatus?.port || '(空)'} · 发件账号 {mailStatus?.user || '(空)'}
+                            {mailStatus?.lastMail ? ` · 最近一次发信：${fmtTime(mailStatus.lastMail.at)} ${mailStatus.lastMail.ok ? '成功' : '失败 ' + (mailStatus.lastMail.error || '')}` : ' · 尚无发信记录'}
+                        </p>
+                        <div className="row" style={{ marginTop: 10 }}>
+                            <input
+                                className="input"
+                                style={{ maxWidth: 280 }}
+                                placeholder="测试收件人（留空则发给告警收件人）"
+                                value={testTo}
+                                onChange={(e) => setTestTo(e.target.value)}
+                            />
+                            <button
+                                className="btn btn-sm"
+                                disabled={testing || !isAdmin}
+                                onClick={async () => {
+                                    setTesting(true);
+                                    try {
+                                        const r = await api.post('/api/mail/test', { to: testTo.trim() });
+                                        toast(`测试邮件已发送：成功 ${r.sent || 0} 封${r.failed ? `，失败 ${r.failed} 封` : ''}`, 'ok');
+                                        await load();
+                                    } catch (e) {
+                                        toast(e.message, 'bad');
+                                    } finally {
+                                        setTesting(false);
+                                    }
+                                }}
+                            >
+                                {testing ? '发送中…' : '发送测试邮件'}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {tab === 'storage' && (
+                <div className="card">
+                    <div className="card-head">
+                        <div className="card-title">对象存储（七牛云）</div>
+                        <button className="btn btn-primary btn-sm" disabled={busy || !isAdmin} onClick={() => save(STORAGE_FIELDS.map((f) => f[0]))}>
+                            保存
+                        </button>
+                    </div>
+                    <div className="grid grid-2">
+                        {STORAGE_FIELDS.map(([key, label, ph]) => (
+                            <div className="field" key={key}>
+                                <label>{label}</label>
+                                <input
+                                    className="input"
+                                    type={/sk$|pass$/.test(key) ? 'password' : 'text'}
+                                    placeholder={ph}
+                                    value={settings[key] ?? ''}
+                                    disabled={!isAdmin}
+                                    onChange={(e) => setSettings({ ...settings, [key]: e.target.value })}
+                                />
+                            </div>
+                        ))}
+                    </div>
+                    <p className="mono" style={{ marginTop: 10 }}>
+                        AK/SK 以 AES-256-GCM 加密存库，接口只回显 ******；留空表示不修改。子账号只需要对象存储的列举/读写权限，按桶前缀授权即可。
+                        桶列表由账号实时列举，不写死桶名 —— 新建桶后刷新「对象存储」页即可看到。
+                    </p>
+                    <p className="mono">
+                        软删除会把对象移动到 <code>_trash/日期/</code> 前缀下（需人工清理），不做硬删以免误操作。
                     </p>
                 </div>
             )}
@@ -242,7 +346,7 @@ export default function Settings({ toast, session }) {
                                                 'report.frequency': settings['report.frequency'] ?? 'daily',
                                                 'report.hour': settings['report.hour'] ?? '9',
                                                 'report.weekday': settings['report.weekday'] ?? '1',
-                                                'report.recipients': [...(reportRecipients || []), ...extraRecipients.split(/[,;\\s]+/).map((x) => x.trim()).filter((x) => x.includes('@'))].join(',')
+                                                'report.recipients': [...(reportRecipients || []), ...splitEmails(extraRecipients)].join(',')
                                             }
                                         });
                                         toast('报告设置已保存', 'ok');

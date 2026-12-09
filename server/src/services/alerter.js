@@ -1,19 +1,15 @@
 /**
  * 告警引擎：阈值判定 + 冷却 + 邮件通知
+ *
+ * 与 2.0 的差异：
+ *  - 发信走 mailer（逐收件人单发 + 落库 mail_log）
+ *  - 节点恢复上报时自动 resolve server.offline（2.0 只会 raise，永不恢复）
+ *  - 告警邮件里带上恢复提示，notified 标记只在真正发出后置 1
  */
 'use strict';
 
-const nodemailer = require('nodemailer');
 const { db, getSetting } = require('../db');
-
-function notifyTransport() {
-    const host = getSetting('smtp.host');
-    const port = Number(getSetting('smtp.port') || 465);
-    const user = getSetting('smtp.user');
-    const pass = getSetting('smtp.pass');
-    if (!host || !user || !pass) return null;
-    return nodemailer.createTransport({ host, port, secure: port === 465, auth: { user, pass } });
-}
+const mailer = require('./mailer');
 
 function openAlert(serverId, rule) {
     return db
@@ -42,42 +38,59 @@ function raise({ serverId, rule, level = 'warn', message, value }) {
 }
 
 function resolve(serverId, rule) {
-    db.prepare("UPDATE alerts SET status = 'resolved', resolved_at = ? WHERE server_id = ? AND rule = ? AND status = 'open'").run(
-        Date.now(),
-        serverId,
-        rule
-    );
+    return db
+        .prepare("UPDATE alerts SET status = 'resolved', resolved_at = ? WHERE server_id = ? AND rule = ? AND status = 'open'")
+        .run(Date.now(), serverId, rule).changes;
+}
+
+/** 节点重新上报：把离线告警收掉 */
+function markSeen(serverId) {
+    const changed = resolve(serverId, 'server.offline');
+    if (changed) console.log(`[alert] 节点 #${serverId} 已恢复在线，离线告警自动关闭`);
+    return changed;
+}
+
+function recipients() {
+    const raw = String(getSetting('notify.emails') || '').trim();
+    return raw;
 }
 
 async function notifyEmail(alerts) {
-    if (!alerts.length) return;
-    const to = String(getSetting('notify.emails') || '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-    if (!to.length) return;
-    const transport = notifyTransport();
-    if (!transport) {
-        console.log('[alert] SMTP 未配置，跳过邮件通知：' + alerts.map((a) => a.message).join('；'));
-        return;
+    if (!alerts.length) return { ok: false, sent: 0 };
+    const to = recipients();
+    if (!to) {
+        console.log('[alert] 未配置 notify.emails，跳过邮件通知：' + alerts.map((a) => a.message).join('；'));
+        return { ok: false, sent: 0, error: '未配置告警收件人' };
     }
+
     const body = alerts.map((a) => `- [${a.level}] ${a.message}（${a.rule}=${a.value}）`).join('\n');
-    try {
-        await transport.sendMail({
-            from: `"北域监控" <${getSetting('smtp.user')}>`,
-            to: to.join(','),
-            subject: `【监控告警】${alerts.length} 条新告警`,
-            text: `以下服务器触发告警：\n\n${body}\n\n请登录监控面板查看详情。`,
-            html: `<div style="font-family:sans-serif;line-height:1.8">
-                <p>以下服务器触发告警：</p>
-                <ul>${alerts.map((a) => `<li><b>[${a.level}]</b> ${a.message}（${a.rule}=${a.value}）</li>`).join('')}</ul>
-                <p style="color:#666">请登录监控面板查看详情。</p>
-            </div>`
-        });
+    const r = await mailer.sendMail({
+        to,
+        subject: `【监控告警】${alerts.length} 条新告警 · ${new Date().toLocaleString('zh-CN', { hour12: false })}`,
+        text: `以下服务器触发告警：\n\n${body}\n\n处理完成后登录监控面板确认，告警会自动关闭。\n`,
+        html: `<div style="font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;line-height:1.8;color:#1a2438">
+            <p style="margin:0 0 10px">以下服务器触发告警：</p>
+            <table style="border-collapse:collapse;font-size:13px">
+              ${alerts
+                  .map(
+                      (a) =>
+                          `<tr><td style="padding:6px 10px;border-bottom:1px solid #eef2f9;color:${a.level === 'error' ? '#c02b3c' : '#b9740a'}">[${a.level}]</td><td style="padding:6px 10px;border-bottom:1px solid #eef2f9">${String(a.message).replace(
+                              /[<>&"]/g,
+                              (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c])
+                          )}</td></tr>`
+                  )
+                  .join('')}
+            </table>
+            <p style="color:#666;margin-top:14px">处理完成后登录监控面板确认，告警会自动关闭。</p>
+        </div>`,
+        kind: 'alert',
+        ref: alerts.map((a) => a.id).join(',')
+    });
+
+    if (r.ok && r.sent > 0) {
         db.prepare(`UPDATE alerts SET notified = 1 WHERE id IN (${alerts.map(() => '?').join(',')})`).run(...alerts.map((a) => a.id));
-    } catch (e) {
-        console.error('[alert] 邮件通知失败：', e.message);
     }
+    return r;
 }
 
 /** 对一次上报做阈值检查 */
@@ -116,14 +129,16 @@ function evaluate(server, metrics) {
         push('load.high', 'warn', `${label} 负载 ${metrics.load.load1}（每核 ${(metrics.load.load1 / cores).toFixed(2)}）`, metrics.load.load1);
     else resolve(server.id, 'load.high');
 
-    if (metrics.systemd && Array.isArray(metrics.systemd.failed) && metrics.systemd.failed.length)
-        push(
-            'service.failed',
-            'error',
-            `${label} 有 ${metrics.systemd.failed.length} 个 systemd 服务失败：${metrics.systemd.failed.slice(0, 3).join(', ')}`,
-            metrics.systemd.failed.length
-        );
-    else resolve(server.id, 'service.failed');
+    if (String(getSetting('alert.serviceFailed') || '1') === '1') {
+        if (metrics.systemd && Array.isArray(metrics.systemd.failed) && metrics.systemd.failed.length)
+            push(
+                'service.failed',
+                'error',
+                `${label} 有 ${metrics.systemd.failed.length} 个 systemd 服务失败：${metrics.systemd.failed.slice(0, 3).join(', ')}`,
+                metrics.systemd.failed.length
+            );
+        else resolve(server.id, 'service.failed');
+    }
 
     if (picked.length) notifyEmail(picked).catch(() => {});
     return picked;
@@ -132,7 +147,7 @@ function evaluate(server, metrics) {
 /** 离线检测（由主控定时任务调用） */
 async function checkOffline() {
     const limit = Number(getSetting('alert.offlineSeconds') || 90) * 1000;
-    const servers = db.prepare("SELECT * FROM servers WHERE status = 'online'").all();
+    const servers = db.prepare("SELECT * FROM servers WHERE status = 'online' AND (deleted_at IS NULL)").all();
     const picked = [];
     for (const s of servers) {
         const last = s.last_seen_at || 0;
@@ -152,4 +167,17 @@ async function checkOffline() {
     return picked.length;
 }
 
-module.exports = { evaluate, checkOffline, notifyEmail, raise, resolve };
+/** 手动测试告警（设置页「发送测试告警」） */
+async function sendTestAlert() {
+    const s = db.prepare('SELECT * FROM servers ORDER BY id LIMIT 1').get();
+    const fake = {
+        id: s ? s.id : 0,
+        rule: 'test.manual',
+        level: 'warn',
+        message: `这是一条测试告警${s ? `（示例节点：${s.label || s.hostname}）` : ''}，收到即说明告警通道正常`,
+        value: 'test'
+    };
+    return notifyEmail([fake]);
+}
+
+module.exports = { evaluate, checkOffline, notifyEmail, raise, resolve, markSeen, sendTestAlert };

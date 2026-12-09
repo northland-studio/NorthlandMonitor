@@ -271,7 +271,8 @@ export default function NodeDetail({ id, onBack, toast, session }) {
                         </button>
                     </h1>
                     <p className="page-sub">
-                        {server.os} · {m.os ? m.os.kernel : ''} · 心跳 {timeAgo(server.last_seen_at)} · Agent {server.agent_version || '—'}
+                        {server.os} · {m.os ? m.os.kernel : ''} · 心跳 {timeAgo(server.lastSeenAt || server.last_seen_at)} · Agent {server.agentVersion || server.agent_version || '—'}
+                        {server.ipPublic || server.ipInternal || server.ip ? ` · ${server.ipPublic || server.ipInternal || server.ip}` : ''}
                     </p>
                 </div>
                 <div className="row">
@@ -293,6 +294,88 @@ export default function NodeDetail({ id, onBack, toast, session }) {
                         返回
                     </button>
                 </div>
+            </div>
+
+            <div className="row" style={{ marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
+                <button
+                    className="btn btn-sm"
+                    onClick={async () => {
+                        const next = window.prompt('分组名（留空表示不分组）', server.grp || '');
+                        if (next === null) return;
+                        try {
+                            await api.patch(`/api/servers/${id}`, { grp: next.trim() });
+                            toast('分组已更新', 'ok');
+                            await load();
+                        } catch (e) {
+                            toast(e.message, 'bad');
+                        }
+                    }}
+                >
+                    改分组{server.grp ? `（${server.grp}）` : ''}
+                </button>
+                <button
+                    className="btn btn-sm"
+                    onClick={async () => {
+                        const next = window.prompt('标签（逗号分隔）', (server.tags || []).join(','));
+                        if (next === null) return;
+                        const tags = next.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
+                        try {
+                            await api.patch(`/api/servers/${id}`, { tags });
+                            toast('标签已更新', 'ok');
+                            await load();
+                        } catch (e) {
+                            toast(e.message, 'bad');
+                        }
+                    }}
+                >
+                    改标签
+                </button>
+                <button
+                    className="btn btn-sm"
+                    onClick={async () => {
+                        const next = window.prompt('节点备注', server.note || '');
+                        if (next === null) return;
+                        try {
+                            await api.patch(`/api/servers/${id}`, { note: next.trim() });
+                            toast('备注已更新', 'ok');
+                            await load();
+                        } catch (e) {
+                            toast(e.message, 'bad');
+                        }
+                    }}
+                >
+                    备注
+                </button>
+                <button
+                    className="btn btn-sm"
+                    onClick={async () => {
+                        if (!window.confirm('重新签发接入凭证？该节点旧凭证立即失效，需要用新命令重新接入。')) return;
+                        try {
+                            const r = await api.post(`/api/servers/${id}/rotate-token`, {});
+                            window.prompt('新凭证已生成，复制后更新节点的 /etc/xuanjian-agent/config.json', r.token);
+                            await load();
+                        } catch (e) {
+                            toast(e.message, 'bad');
+                        }
+                    }}
+                >
+                    轮换凭证
+                </button>
+                <button
+                    className="btn btn-sm btn-danger"
+                    onClick={async () => {
+                        if (!window.confirm(`确认删除节点「${server.label || server.hostname}」？历史指标保留，列表将不再显示。`)) return;
+                        try {
+                            await api.del(`/api/servers/${id}`);
+                            toast('节点已删除', 'ok');
+                            onBack();
+                        } catch (e) {
+                            toast(e.message, 'bad');
+                        }
+                    }}
+                >
+                    删除节点
+                </button>
             </div>
 
             {tab === 'overview' && (

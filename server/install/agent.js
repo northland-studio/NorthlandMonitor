@@ -1,19 +1,21 @@
 #!/usr/bin/env node
 /**
- * 玄剑工作室监控 Agent（单文件、零依赖）
+ * 北域监控 Agent（单文件、零依赖）
  *
  * 职责：
  *  1. 注册到主控（一次性 Token）
- *  2. 定时采集指标并上报（CPU/内存/磁盘/网络/负载/进程/PM2/systemd/fail2ban）
- *  3. 心跳 + 拉取白名单动作并执行，回传结果
+ *  2. 定时采集指标并上报（CPU/内存/磁盘/网络/负载/进程/PM2/systemd|openrc/fail2ban）
+ *  3. 长轮询命令通道：拉取白名单动作并执行，回传结果（延迟 < 1 秒）
  *
- * 安全设计：
+ * 安全设计（v2.1 重写，修复 2.0 的命令注入）：
  *  - 只主动出站，不监听任何端口
- *  - 动作必须同时满足：主控已审批 + 动作类型在本地白名单 + 参数通过本地校验 + 时间戳新鲜
- *  - 远程 Shell 不在白名单内；日志读取限定在允许目录
+ *  - **不再拼接任何 shell 字符串**：所有外部命令一律 execFile(file, args[])
+ *  - 动作必须同时满足：主控已审批 + 类型在本地白名单 + 参数精确匹配白名单 + 时间戳新鲜
+ *  - 日志读取、目录列举、过期文件清理全部用 Node fs 实现（不经过 tail/find）
+ *  - 远程 Shell 仍然不在白名单内
  *
  * 配置：/etc/xuanjian-agent/config.json
- *  { "master": "https://monitor.xuanjian.top", "token": "一次性Token" }
+ *   { "master": "https://monitor.xuanjian.top", "token": "一次性Token" }
  */
 'use strict';
 
@@ -22,12 +24,13 @@ const path = require('node:path');
 const os = require('node:os');
 const https = require('node:https');
 const http = require('node:http');
-const { exec } = require('node:child_process');
+const { execFile } = require('node:child_process');
 
 const CONFIG_PATH = process.env.AGENT_CONFIG || '/etc/xuanjian-agent/config.json';
-const STATE_PATH = '/etc/xuanjian-agent/state.json';
-const VERSION = '2.0.0';
-const LOG_PATH = '/var/log/xuanjian-agent.log';
+const STATE_PATH = process.env.AGENT_STATE || path.join(path.dirname(CONFIG_PATH), 'state.json');
+const DATA_DIR = process.env.AGENT_DATA_DIR || path.join(path.dirname(CONFIG_PATH), 'data');
+const VERSION = '2.1.0';
+const LOG_PATH = process.env.AGENT_LOG || '/var/log/xuanjian-agent.log';
 
 /* ---------------- 基础工具 ---------------- */
 
@@ -54,15 +57,66 @@ function writeJson(p, v) {
     fs.writeFileSync(p, JSON.stringify(v, null, 2), { mode: 0o600 });
 }
 
-function sh(cmd, timeout = 8000) {
+function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * 执行外部命令（唯一入口，永不经过 shell）
+ * @returns {Promise<{ok:boolean, code:number, stdout:string, stderr:string}>}
+ */
+function run(file, args = [], { timeout = 8000, env } = {}) {
     return new Promise((resolve) => {
-        exec(cmd, { timeout, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
-            resolve(err ? '' : String(stdout || ''));
-        });
+        execFile(
+            file,
+            args.map(String),
+            { timeout, maxBuffer: 8 * 1024 * 1024, env: env || process.env, windowsHide: true },
+            (err, stdout, stderr) => {
+                const out = String(stdout || '');
+                const errOut = String(stderr || '');
+                if (err) {
+                    resolve({ ok: false, code: typeof err.code === 'number' ? err.code : 1, stdout: out, stderr: errOut || err.message });
+                } else {
+                    resolve({ ok: true, code: 0, stdout: out, stderr: errOut });
+                }
+            }
+        );
     });
 }
 
-/* ---------------- 采集 ---------------- */
+/** 只取 stdout，失败返回 '' */
+async function out(file, args, opts) {
+    const r = await run(file, args, opts);
+    return r.ok ? r.stdout : '';
+}
+
+/* ---------------- 系统画像（发行版/init 系统） ---------------- */
+
+function detectProfile() {
+    let pretty = 'unknown';
+    let id = '';
+    try {
+        const rel = fs.readFileSync('/etc/os-release', 'utf8');
+        const p = /PRETTY_NAME="?([^"\n]+)"?/.exec(rel);
+        const i = /^ID="?([^"\n]+)"?/m.exec(rel);
+        if (p) pretty = p[1];
+        if (i) id = i[1];
+    } catch {
+        /* ignore */
+    }
+    const hasSystemd = fs.existsSync('/run/systemd/system');
+    const hasOpenrc = fs.existsSync('/sbin/openrc') || fs.existsSync('/sbin/rc-service');
+    return {
+        id,
+        pretty,
+        init: hasSystemd ? 'systemd' : hasOpenrc ? 'openrc' : 'unknown',
+        hasFail2ban: fs.existsSync('/usr/bin/fail2ban-client') || fs.existsSync('/usr/local/bin/fail2ban-client')
+    };
+}
+
+const PROFILE = detectProfile();
+
+/* ---------------- 采集：CPU / 内存 / 磁盘 / 网络 / 负载 ---------------- */
 
 let lastCpu = null;
 let lastNet = null;
@@ -101,15 +155,13 @@ function memory() {
         }
         const total = m.MemTotal || 0;
         const avail = m.MemAvailable || m.MemFree || 0;
-        const swapTotal = m.SwapTotal || 0;
-        const swapFree = m.SwapFree || 0;
         return {
             totalMb: Math.round(total / 1024),
             usedMb: Math.round((total - avail) / 1024),
             availMb: Math.round(avail / 1024),
             pct: total ? Number((((total - avail) / total) * 100).toFixed(1)) : 0,
-            swapTotalMb: Math.round(swapTotal / 1024),
-            swapFreeMb: Math.round(swapFree / 1024)
+            swapTotalMb: Math.round((m.SwapTotal || 0) / 1024),
+            swapFreeMb: Math.round((m.SwapFree || 0) / 1024)
         };
     } catch {
         const total = os.totalmem();
@@ -126,21 +178,22 @@ function memory() {
 }
 
 async function disks() {
-    const out = await sh("df -P -k 2>/dev/null | awk 'NR>1 && $1 ~ /^\\/dev\\// {print $1\"|\"$2\"|\"$3\"|\"$4\"|\"$5\"|\"$6}'");
+    const r = await run('df', ['-P', '-k']);
     const rows = [];
-    for (const line of out.split('\n')) {
-        if (!line.trim()) continue;
-        const [dev, total, used, avail, pct, mount] = line.split('|');
+    for (const line of r.stdout.split('\n').slice(1)) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length < 6) continue;
+        const [dev, total, used, avail, pct, ...mountParts] = parts;
+        if (!dev.startsWith('/dev/')) continue;
         rows.push({
             dev,
-            mount,
+            mount: mountParts.join(' '),
             totalMb: Math.round(Number(total) / 1024),
             usedMb: Math.round(Number(used) / 1024),
             availMb: Math.round(Number(avail) / 1024),
             pct: Number(String(pct).replace('%', ''))
         });
     }
-    // 只保留挂载点较短的（避免容器/临时挂载刷屏）
     return rows
         .filter((d) => d.mount && d.mount.split('/').length <= 3)
         .sort((a, b) => b.totalMb - a.totalMb)
@@ -155,13 +208,11 @@ function network() {
         for (const line of lines) {
             const parts = line.split(':');
             if (parts.length !== 2) continue;
-            iface: {
-                const name = parts[0].trim();
-                if (name === 'lo') break iface;
-                const nums = parts[1].trim().split(/\s+/).map(Number);
-                rx += nums[0] || 0;
-                tx += nums[8] || 0;
-            }
+            const name = parts[0].trim();
+            if (name === 'lo') continue;
+            const nums = parts[1].trim().split(/\s+/).map(Number);
+            rx += nums[0] || 0;
+            tx += nums[8] || 0;
         }
         const now = Date.now();
         let rxRate = 0;
@@ -197,11 +248,33 @@ function uptimeSec() {
     }
 }
 
+/** 网卡地址（内网/公网分开，供面板展示与运维定位） */
+function netAddresses() {
+    const ifaces = os.networkInterfaces();
+    const ips = [];
+    for (const [name, list] of Object.entries(ifaces)) {
+        for (const a of list || []) {
+            if (a.family !== 'IPv4' || a.internal) continue;
+            ips.push({ iface: name, address: a.address });
+        }
+    }
+    const isPrivate = (ip) =>
+        /^10\./.test(ip) || /^192\.168\./.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip) || /^169\.254\./.test(ip);
+    return {
+        all: ips,
+        internal: ips.filter((i) => isPrivate(i.address)).map((i) => i.address),
+        public: ips.filter((i) => !isPrivate(i.address)).map((i) => i.address)
+    };
+}
+
+/* ---------------- 采集：进程 / PM2 / 服务 / fail2ban ---------------- */
+
 async function topProcesses(limit = 12) {
-    const out = await sh(`ps -eo pid,pcpu,pmem,rss,etime,comm --sort=-pcpu --no-headers 2>/dev/null | head -${limit}`);
-    return out
+    const r = await run('ps', ['-eo', 'pid,pcpu,pmem,rss,etime,comm', '--sort=-pcpu', '--no-headers']);
+    return r.stdout
         .split('\n')
         .filter((l) => l.trim())
+        .slice(0, limit)
         .map((l) => {
             const parts = l.trim().split(/\s+/);
             return {
@@ -216,14 +289,15 @@ async function topProcesses(limit = 12) {
 }
 
 async function pm2List() {
-    const exists = await sh('command -v pm2 >/dev/null && echo yes');
-    if (!exists.trim()) return [];
-    // systemd 环境下 HOME/PATH 可能不完整，显式补上并回退到登录 shell
-    let out = await sh('env HOME=/root PATH=/usr/local/bin:/usr/bin:/bin pm2 jlist 2>/dev/null');
-    if (!out.trim()) out = await sh("bash -lc 'pm2 jlist' 2>/dev/null");
-    if (!out.trim()) return [];
+    const PATH_ENV = '/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin';
+    let r = await run('pm2', ['jlist'], { env: { ...process.env, HOME: '/root', PATH: PATH_ENV }, timeout: 12000 });
+    if (!r.ok || !r.stdout.trim()) {
+        r = await run('bash', ['-lc', 'pm2 jlist'], { timeout: 12000 });
+    }
+    if (!r.ok || !r.stdout.trim()) return [];
     try {
-        const arr = JSON.parse(out);
+        const arr = JSON.parse(r.stdout);
+        if (!Array.isArray(arr)) return [];
         return arr.map((p) => {
             const e = p.pm2_env || {};
             const mon = p.monit || {};
@@ -241,8 +315,8 @@ async function pm2List() {
     }
 }
 
-function parseUnits(out) {
-    return out
+function parseUnits(text) {
+    return text
         .split('\n')
         .map((l) => l.trim())
         .filter(Boolean)
@@ -251,37 +325,58 @@ function parseUnits(out) {
 }
 
 async function systemdSummary() {
-    const out = await sh('systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null');
-    const units = parseUnits(out);
-    const failedOut = await sh('systemctl list-units --type=service --state=failed --no-legend --no-pager 2>/dev/null');
+    if (PROFILE.init !== 'systemd') return { kind: PROFILE.init, runningCount: 0, running: [], failed: [] };
+    const running = await out('systemctl', ['list-units', '--type=service', '--state=running', '--no-legend', '--no-pager']);
+    const failedOut = await out('systemctl', ['list-units', '--type=service', '--state=failed', '--no-legend', '--no-pager']);
+    const units = parseUnits(running);
     const failed = parseUnits(failedOut);
-    return { runningCount: units.length, running: units.slice(0, 40), failed };
+    return { kind: 'systemd', runningCount: units.length, running: units.slice(0, 40), failed };
 }
 
-async function fail2ban() {
-    const has = await sh('command -v fail2ban-client >/dev/null && echo yes');
-    if (!has.trim()) return { installed: false, jails: [] };
-    const status = await sh('fail2ban-client status 2>/dev/null');
+async function openrcSummary() {
+    const r = await run('rc-status', ['-a', '--no-color'], { timeout: 10000 });
+    const running = [];
+    const failed = [];
+    for (const line of r.stdout.split('\n')) {
+        const m = /^\s*([A-Za-z0-9_.\-@]+)\s+\[\s*(started|stopped|crashed|starting)\s*\]/.exec(line);
+        if (!m) continue;
+        if (m[2] === 'started') running.push(m[1]);
+        if (m[2] === 'crashed') failed.push(m[1]);
+    }
+    return { kind: 'openrc', runningCount: running.length, running: running.slice(0, 40), failed };
+}
+
+async function servicesSummary() {
+    try {
+        return PROFILE.init === 'systemd' ? await systemdSummary() : await openrcSummary();
+    } catch {
+        return { kind: PROFILE.init, runningCount: 0, running: [], failed: [] };
+    }
+}
+
+async function fail2banInfo() {
+    if (!PROFILE.hasFail2ban) return { installed: false, jails: [] };
+    const st = await run('fail2ban-client', ['status']);
+    if (!st.ok) return { installed: false, jails: [] };
     const jails = [];
-    const m = /Jail list:\s*(.+)/.exec(status);
+    const m = /Jail list:\s*(.+)/.exec(st.stdout);
     if (m) {
         for (const jail of m[1].split(',').map((s) => s.trim()).filter(Boolean)) {
-            const detail = await sh(`fail2ban-client status ${jail} 2>/dev/null`);
-            const banned = /Currently banned:\s*(\d+)/.exec(detail);
-            const total = /Total banned:\s*(\d+)/.exec(detail);
-            const listMatch = /Banned IP list:\s*(.*)/.exec(detail);
-            const bannedIps = listMatch
-                ? listMatch[1]
-                      .split(/\s+/)
-                      .map((s) => s.trim())
-                      .filter(Boolean)
-                      .slice(0, 30)
-                : [];
+            const detail = await run('fail2ban-client', ['status', jail]);
+            const banned = /Currently banned:\s*(\d+)/.exec(detail.stdout);
+            const total = /Total banned:\s*(\d+)/.exec(detail.stdout);
+            const list = /Banned IP list:\s*(.*)/.exec(detail.stdout);
             jails.push({
                 name: jail,
                 currentlyBanned: banned ? Number(banned[1]) : 0,
                 totalBanned: total ? Number(total[1]) : 0,
-                bannedIps
+                bannedIps: list
+                    ? list[1]
+                          .split(/\s+/)
+                          .map((s) => s.trim())
+                          .filter(Boolean)
+                          .slice(0, 30)
+                    : []
             });
         }
     }
@@ -289,17 +384,11 @@ async function fail2ban() {
 }
 
 function osInfo() {
-    let pretty = 'unknown';
-    try {
-        const rel = fs.readFileSync('/etc/os-release', 'utf8');
-        const m = /PRETTY_NAME="([^"]+)"/.exec(rel);
-        if (m) pretty = m[1];
-    } catch {
-        /* ignore */
-    }
     return {
         hostname: os.hostname(),
-        os: pretty,
+        os: PROFILE.pretty,
+        id: PROFILE.id,
+        init: PROFILE.init,
         kernel: os.release(),
         arch: os.arch(),
         nodeVersion: process.version
@@ -307,37 +396,29 @@ function osInfo() {
 }
 
 async function collect() {
-    const [diskList, procs, pm2, sysd, f2b] = await Promise.all([
-        disks(),
-        topProcesses(),
-        pm2List(),
-        systemdSummary(),
-        fail2ban()
-    ]);
-    const cpu = cpuUsage();
-    const mem = memory();
-    const net = network();
-    const load = loadAvg();
+    const [diskList, procs, pm2, svc, f2b] = await Promise.all([disks(), topProcesses(), pm2List(), servicesSummary(), fail2banInfo()]);
     return {
         ts: Date.now(),
         agentVersion: VERSION,
         os: osInfo(),
-        cpu,
-        mem,
-        load,
+        cpu: cpuUsage(),
+        mem: memory(),
+        load: loadAvg(),
         uptimeSec: uptimeSec(),
         disks: diskList,
-        net,
+        net: network(),
+        netAddr: netAddresses(),
         procs,
         pm2,
-        systemd: sysd,
-        fail2ban: f2b
+        systemd: svc,
+        fail2ban: f2b,
+        caps: Object.keys(ACTIONS)
     };
 }
 
 /* ---------------- HTTP 客户端（零依赖） ---------------- */
 
-function request(baseUrl, method, urlPath, token, body, timeoutMs = 20000) {
+function request(baseUrl, method, urlPath, token, body, timeoutMs = 25000) {
     return new Promise((resolve) => {
         let u;
         try {
@@ -347,7 +428,7 @@ function request(baseUrl, method, urlPath, token, body, timeoutMs = 20000) {
         }
         const isHttps = u.protocol === 'https:';
         const data = body ? Buffer.from(JSON.stringify(body)) : null;
-        const headers = { 'User-Agent': `xuanjian-agent/${VERSION}` };
+        const headers = { 'User-Agent': `northland-agent/${VERSION}` };
         if (token) headers['X-Agent-Token'] = token;
         if (data) {
             headers['Content-Type'] = 'application/json';
@@ -391,52 +472,77 @@ function request(baseUrl, method, urlPath, token, body, timeoutMs = 20000) {
     });
 }
 
-/* ---------------- 白名单动作 ---------------- */
+/* ---------------- 白名单（精确匹配，不再用前缀） ---------------- */
 
-/** 允许重启/操作的 systemd 单元白名单（前缀匹配） */
-const ALLOWED_UNITS = [
-    'xuanjian-group-bot',
-    'napcat',
-    'nginx',
-    'mysql',
-    'redis',
-    'docker',
-    'fail2ban',
-    'xuanjian-'
-];
-/** 允许操作的 pm2 进程白名单（前缀匹配） */
-const ALLOWED_PM2 = ['xuanjian-guild', 'monitor', 'zhuopu', 'beiyu', 'nork', 'northbooker', 'xuanjian-notice', 'napcat'];
-/** 允许读取的日志目录（路径必须以这些前缀开头） */
+/** 允许重启/操作的 systemd / openrc 服务（精确名字，白名单外一律拒绝） */
+const ALLOWED_UNITS = new Set([
+    'xuanjian-group-bot.service',
+    'napcat.service',
+    'nginx.service',
+    'mysql.service',
+    'mariadb.service',
+    'redis.service',
+    'redis-server.service',
+    'docker.service',
+    'fail2ban.service',
+    'cron.service',
+    'northland-monitor.service'
+]);
+/** openrc 版本（无 .service 后缀） */
+const ALLOWED_OPENRC = new Set(['nginx', 'mysql', 'mariadb', 'redis', 'docker', 'fail2ban', 'crond']);
+
+/** 允许操作的 pm2 进程（精确名字） */
+const ALLOWED_PM2 = new Set(['xuanjian-guild', 'monitor', 'zhuopu', 'beiyu', 'nork', 'northbooker', 'xuanjian-notice', 'napcat']);
+
+/** 允许读取的日志目录（路径前缀，且做 realpath + 越界检查） */
 const ALLOWED_LOG_PREFIXES = ['/var/log/', '/var/www/', '/opt/', '/root/.pm2/logs/'];
-/** 文件管理允许访问的根目录（只读） */
-const ALLOWED_FILE_ROOTS = ['/var/www/', '/var/log/', '/opt/', '/root/', '/etc/nginx/', '/srv/', '/home/', '/tmp/'];
+/** 文件管理允许访问的根目录 */
+const ALLOWED_FILE_ROOTS = ['/var/www/', '/var/log/', '/opt/', '/root/', '/etc/nginx/', '/srv/', '/home/', '/tmp/', '/var/lib/'];
+/** 允许清理的备份目录（精确值，必须带结尾斜杠） */
+const ALLOWED_CLEANUP_DIRS = new Set(['/var/beifen/', '/opt/minecraft-backups/', '/tmp/']);
 
-function inWhitelist(value, list) {
-    return list.some((p) => value === p || value.startsWith(p));
+const UNIT_RE = /^[A-Za-z0-9@._-]{1,64}$/;
+const PM2_RE = /^[A-Za-z0-9@._-]{1,64}$/;
+const JAIL_RE = /^[A-Za-z0-9_.-]{1,40}$/;
+const IP_RE = /^[0-9a-fA-F.:]{3,45}$/;
+
+function safeUnit(unit) {
+    const v = String(unit || '');
+    if (!UNIT_RE.test(v)) return null;
+    if (PROFILE.init === 'systemd') {
+        const name = v.endsWith('.service') ? v : v + '.service';
+        return ALLOWED_UNITS.has(name) ? name : null;
+    }
+    const bare = v.replace(/\.service$/, '');
+    return ALLOWED_OPENRC.has(bare) ? bare : null;
 }
 
-/** 把路径规范化并校验是否在允许的根目录内（防目录穿越） */
+/**
+ * 规范化并校验路径是否落在允许根目录内（防目录穿越 / 符号链接越界）
+ */
 function safeFilePath(input, { allowRootDir = false } = {}) {
-    const raw = String(input || '/var/www');
-    if (raw.includes('\0') || raw.includes('..')) return null;
+    const raw = String(input || '');
+    if (!raw || raw.includes('\0') || raw.includes('..')) return null;
+    const abs = path.isAbsolute(raw) ? raw : path.resolve(raw);
     let resolved;
     try {
-        resolved = fs.realpathSync(raw);
+        resolved = fs.realpathSync(abs);
     } catch {
-        resolved = path.normalize(raw);
+        resolved = path.normalize(abs);
     }
-    const isDir = (() => {
+    const ok = ALLOWED_FILE_ROOTS.some((root) => {
+        const r = root.replace(/\/$/, '');
+        return resolved === r || resolved.startsWith(root);
+    });
+    if (!ok) return null;
+    if (!allowRootDir) {
         try {
-            return fs.statSync(resolved).isDirectory();
+            if (fs.statSync(resolved).isDirectory()) return null;
         } catch {
-            return false;
+            /* 文件不存在时交给调用方报错 */
         }
-    })();
-    if (isDir && !allowRootDir) {
-        // 目录本身也要在白名单内
     }
-    const ok = ALLOWED_FILE_ROOTS.some((root) => resolved === root.replace(/\/$/, '') || resolved.startsWith(root));
-    return ok ? resolved : null;
+    return resolved;
 }
 
 function isBinary(buf) {
@@ -445,76 +551,288 @@ function isBinary(buf) {
     return false;
 }
 
+/** 纯 Node 实现的 tail（不调用 tail/find，无注入面） */
+function tailFile(file, lines) {
+    const st = fs.statSync(file);
+    const maxBytes = 2 * 1024 * 1024;
+    const start = Math.max(0, st.size - maxBytes);
+    const len = st.size - start;
+    const fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(len);
+    try {
+        fs.readSync(fd, buf, 0, len, start);
+    } finally {
+        fs.closeSync(fd);
+    }
+    const text = buf.toString('utf8');
+    const arr = text.split('\n');
+    if (start > 0) arr.shift();
+    return arr.slice(-lines).join('\n');
+}
+
+/* ---------------- 加固：SSH / fail2ban ---------------- */
+
+const STATE_DIR = DATA_DIR;
+const SSH_DROPIN = '/etc/ssh/sshd_config.d/99-northland.conf';
+const MATCH_BEGIN = '# BEGIN northland-managed';
+const MATCH_END = '# END northland-managed';
+
+function ensureDir(p) {
+    fs.mkdirSync(p, { recursive: true, mode: 0o700 });
+}
+
+function replaceBlock(file, block) {
+    let existing = '';
+    try {
+        existing = fs.readFileSync(file, 'utf8');
+    } catch {
+        existing = '';
+    }
+    const start = existing.indexOf(MATCH_BEGIN);
+    const end = existing.indexOf(MATCH_END);
+    let next;
+    if (start >= 0 && end > start) {
+        next = existing.slice(0, start) + block + existing.slice(end + MATCH_END.length).replace(/^\n*/, '\n');
+    } else {
+        next = existing ? existing.replace(/\n*$/, '\n\n') + block + '\n' : block + '\n';
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, next, { mode: 0o644 });
+    return next;
+}
+
+async function sshHarden(p) {
+    if (PROFILE.init !== 'systemd') return { ok: false, output: '当前 init 系统不支持自动回滚（仅 systemd）' };
+    const permitRootLogin = String(p.permitRootLogin || 'prohibit-password');
+    const passwordAuth = String(p.passwordAuth || 'no');
+    const maxAuthTries = Math.min(Math.max(Number(p.maxAuthTries) || 3, 1), 10);
+    const port = p.port ? Math.min(Math.max(Number(p.port), 1), 65535) : 0;
+
+    if (!['yes', 'no', 'prohibit-password', 'forced-commands-only'].includes(permitRootLogin)) return { ok: false, output: 'permitRootLogin 取值非法' };
+    if (!['yes', 'no'].includes(passwordAuth)) return { ok: false, output: 'passwordAuth 取值非法' };
+
+    ensureDir(STATE_DIR);
+    const backup = path.join(STATE_DIR, 'sshd-dropin.backup');
+    let hadFile = false;
+    try {
+        fs.copyFileSync(SSH_DROPIN, backup);
+        hadFile = true;
+    } catch {
+        hadFile = false;
+    }
+
+    const lines = [
+        MATCH_BEGIN,
+        '# 由监控面板下发，修改请走面板（面板会在 10 分钟内自动确认，否则回滚）',
+        `PermitRootLogin ${permitRootLogin}`,
+        `PasswordAuthentication ${passwordAuth}`,
+        `MaxAuthTries ${maxAuthTries}`,
+        ...(port ? [`Port ${port}`] : []),
+        MATCH_END
+    ];
+    replaceBlock(SSH_DROPIN, lines.join('\n'));
+
+    const test = await run('sshd', ['-t'], { timeout: 15000 });
+    if (!test.ok) {
+        // 立即回滚，绝不把坏配置留在机器上
+        if (hadFile) fs.copyFileSync(backup, SSH_DROPIN);
+        else fs.rmSync(SSH_DROPIN, { force: true });
+        return { ok: false, output: 'sshd 配置校验失败，已自动回滚：\n' + (test.stderr || test.stdout) };
+    }
+
+    // 写回滚脚本 + 定时器（默认 10 分钟未确认则自动恢复）
+    const minutes = Math.min(Math.max(Number(p.rollbackMinutes) || 10, 1), 60);
+    const rbScript = path.join(STATE_DIR, 'ssh-rollback.sh');
+    const restore = hadFile ? `cp -p '${backup}' '${SSH_DROPIN}'` : `rm -f '${SSH_DROPIN}'`;
+    fs.writeFileSync(rbScript, `#!/bin/sh\n# 自动回滚（未在面板确认时触发）\n${restore}\nsystemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true\n`, {
+        mode: 0o700
+    });
+
+    await run('systemctl', ['stop', 'northland-ssh-rb.timer'], { timeout: 5000 });
+    await run('systemctl', ['reset-failed', 'northland-ssh-rb.service'], { timeout: 5000 });
+    const timer = await run(
+        'systemd-run',
+        ['--on-active', `${minutes}min`, '--unit', 'northland-ssh-rb', '--collect', '/bin/sh', rbScript],
+        { timeout: 15000 }
+    );
+
+    const reload = await run('systemctl', ['reload', 'ssh'], { timeout: 20000 });
+    const reloadOk = reload.ok ? reload : await run('systemctl', ['reload', 'sshd'], { timeout: 20000 });
+
+    return {
+        ok: true,
+        output: [
+            `已写入 ${SSH_DROPIN}`,
+            `PermitRootLogin=${permitRootLogin} PasswordAuthentication=${passwordAuth} MaxAuthTries=${maxAuthTries}${port ? ` Port=${port}` : ''}`,
+            `sshd -t 校验通过；配置已 reload（${reloadOk.ok ? 'ok' : '需手动 reload'}）`,
+            timer.ok ? `自动回滚定时器已启动：${minutes} 分钟后若未在面板确认将恢复原配置` : `回滚定时器创建失败：${timer.stderr || timer.stdout}`,
+            '请在面板点击「确认生效」，否则会自动回滚。'
+        ].join('\n')
+    };
+}
+
+async function sshConfirm() {
+    const r1 = await run('systemctl', ['stop', 'northland-ssh-rb.timer'], { timeout: 8000 });
+    const r2 = await run('systemctl', ['stop', 'northland-ssh-rb.service'], { timeout: 8000 });
+    await run('systemctl', ['reset-failed', 'northland-ssh-rb.service'], { timeout: 5000 });
+    const ok = r1.ok || r2.ok;
+    return { ok: true, output: ok ? '已取消自动回滚定时器，新配置生效。' : '没有待回滚的定时器（可能已超时回滚或已确认）。' };
+}
+
+async function fail2banJail(p) {
+    const jail = String(p.jail || 'sshd');
+    if (!JAIL_RE.test(jail)) return { ok: false, output: 'jail 名称非法' };
+    const maxretry = Math.min(Math.max(Number(p.maxretry) || 5, 1), 50);
+    const bantime = Math.min(Math.max(Number(p.bantime) || 3600, 60), 31536000);
+    const findtime = Math.min(Math.max(Number(p.findtime) || 600, 60), 86400);
+    const file = `/etc/fail2ban/jail.d/northland-${jail}.local`;
+    const block = [
+        MATCH_BEGIN,
+        `[${jail}]`,
+        'enabled = true',
+        `maxretry = ${maxretry}`,
+        `bantime = ${bantime}`,
+        `findtime = ${findtime}`,
+        MATCH_END
+    ].join('\n');
+    replaceBlock(file, block);
+    const reload = await run('fail2ban-client', ['reload'], { timeout: 30000 });
+    return {
+        ok: reload.ok,
+        output: `已写入 ${file}\nmaxretry=${maxretry} bantime=${bantime}s findtime=${findtime}s\nfail2ban reload：${reload.ok ? '成功' : reload.stderr || reload.stdout}`
+    };
+}
+
+/* ---------------- 动作表 ---------------- */
+
 const ACTIONS = {
     'service.restart': {
-        validate: (p) => inWhitelist(String(p.unit || ''), ALLOWED_UNITS),
-        run: async (p) => sh(`systemctl restart ${JSON.stringify(p.unit)}`, 60000) && `已重启 ${p.unit}`
+        validate: (p) => !!safeUnit(p.unit),
+        run: async (p) => {
+            const unit = safeUnit(p.unit);
+            const r = PROFILE.init === 'systemd' ? await run('systemctl', ['restart', unit], { timeout: 60000 }) : await run('rc-service', [unit, 'restart'], { timeout: 60000 });
+            return r.ok ? `已重启 ${unit}` : `重启失败：${r.stderr || r.stdout}`;
+        }
     },
     'service.start': {
-        validate: (p) => inWhitelist(String(p.unit || ''), ALLOWED_UNITS),
-        run: async (p) => sh(`systemctl start ${JSON.stringify(p.unit)}`, 60000) && `已启动 ${p.unit}`
+        validate: (p) => !!safeUnit(p.unit),
+        run: async (p) => {
+            const unit = safeUnit(p.unit);
+            const r = PROFILE.init === 'systemd' ? await run('systemctl', ['start', unit], { timeout: 60000 }) : await run('rc-service', [unit, 'start'], { timeout: 60000 });
+            return r.ok ? `已启动 ${unit}` : `启动失败：${r.stderr || r.stdout}`;
+        }
     },
     'service.stop': {
-        validate: (p) => inWhitelist(String(p.unit || ''), ALLOWED_UNITS),
-        run: async (p) => sh(`systemctl stop ${JSON.stringify(p.unit)}`, 60000) && `已停止 ${p.unit}`
+        validate: (p) => !!safeUnit(p.unit),
+        run: async (p) => {
+            const unit = safeUnit(p.unit);
+            const r = PROFILE.init === 'systemd' ? await run('systemctl', ['stop', unit], { timeout: 60000 }) : await run('rc-service', [unit, 'stop'], { timeout: 60000 });
+            return r.ok ? `已停止 ${unit}` : `停止失败：${r.stderr || r.stdout}`;
+        }
     },
     'pm2.restart': {
-        validate: (p) => inWhitelist(String(p.name || ''), ALLOWED_PM2),
-        run: async (p) => sh(`pm2 restart ${JSON.stringify(p.name)} --update-env`, 60000) && `已重启 pm2:${p.name}`
+        validate: (p) => PM2_RE.test(String(p.name || '')) && ALLOWED_PM2.has(String(p.name)),
+        run: async (p) => {
+            const env = { ...process.env, HOME: '/root', PATH: '/usr/local/bin:/usr/bin:/bin' };
+            const r = await run('pm2', ['restart', String(p.name), '--update-env'], { timeout: 60000, env });
+            return r.ok ? `已重启 pm2:${p.name}` : `重启失败：${r.stderr || r.stdout}`;
+        }
     },
     'log.tail': {
         validate: (p) => {
             const f = String(p.path || '');
-            return ALLOWED_LOG_PREFIXES.some((pre) => f.startsWith(pre)) && !f.includes('..');
+            if (!ALLOWED_LOG_PREFIXES.some((pre) => f.startsWith(pre))) return false;
+            return safeFilePath(f) !== null;
         },
         run: async (p) => {
-            const lines = Math.min(Math.max(Number(p.lines) || 100, 1), 1000);
-            const out = await sh(`tail -n ${lines} ${JSON.stringify(p.path)}`, 15000);
-            return out.slice(0, 200000);
+            const file = safeFilePath(p.path);
+            if (!file) return '路径不在允许范围内';
+            const lines = Math.min(Math.max(Number(p.lines) || 100, 1), 2000);
+            return tailFile(file, lines).slice(0, 200000);
         }
     },
     'disk.cleanup': {
-        validate: (p) => inWhitelist(String(p.target || ''), ['/var/beifen/', '/opt/minecraft-backups/', '/tmp/']),
+        validate: (p) => ALLOWED_CLEANUP_DIRS.has(String(p.target || '')),
         run: async (p) => {
-            const t = String(p.target || '');
-            const keep = Math.max(Number(p.keepDays) || 3, 1);
-            if (!t.endsWith('/')) return '目标必须以 / 结尾';
-            const out = await sh(`find ${JSON.stringify(t)} -maxdepth 1 -type f -mtime +${keep} -delete -print 2>/dev/null | wc -l`, 30000);
-            return `已清理 ${out.trim()} 个超过 ${keep} 天的文件`;
+            const dir = String(p.target);
+            const keepDays = Math.min(Math.max(Number(p.keepDays) || 3, 1), 365);
+            const cutoff = Date.now() - keepDays * 86400000;
+            let deleted = 0;
+            let freedMb = 0;
+            for (const name of fs.readdirSync(dir)) {
+                const full = path.join(dir, name);
+                try {
+                    const st = fs.lstatSync(full);
+                    if (!st.isFile()) continue;
+                    if (st.mtimeMs >= cutoff) continue;
+                    fs.unlinkSync(full);
+                    deleted++;
+                    freedMb += st.size / 1048576;
+                } catch {
+                    /* 单个文件失败不影响其它 */
+                }
+            }
+            return `已清理 ${deleted} 个超过 ${keepDays} 天的文件，释放约 ${freedMb.toFixed(1)} MB`;
         }
     },
     'log.list': {
         validate: () => true,
         run: async () => {
             const rows = [];
-            const listDir = async (dir, label) => {
-                const out = await sh(`find ${JSON.stringify(dir)} -maxdepth 1 -type f -name '*.log' -size -50M 2>/dev/null | head -40`);
-                for (const f of out.split('\n').map((s) => s.trim()).filter(Boolean)) {
-                    const stat = await sh(`stat -c '%s %Y' ${JSON.stringify(f)} 2>/dev/null`);
-                    const [size, mtime] = stat.trim().split(/\s+/);
-                    rows.push({ path: f, group: label, size: Number(size) || 0, mtime: Number(mtime) * 1000 || 0 });
+            const scan = (dir, label) => {
+                let names = [];
+                try {
+                    names = fs.readdirSync(dir);
+                } catch {
+                    return;
+                }
+                for (const name of names) {
+                    if (!name.endsWith('.log')) continue;
+                    const full = path.join(dir, name);
+                    try {
+                        const st = fs.lstatSync(full);
+                        if (!st.isFile() || st.size > 50 * 1048576) continue;
+                        rows.push({ path: full, group: label, size: st.size, mtime: st.mtimeMs });
+                    } catch {
+                        /* ignore */
+                    }
                 }
             };
-            await listDir('/var/log', '系统日志');
-            await listDir('/root/.pm2/logs', 'PM2 日志');
-            await listDir('/var/www', '站点日志');
+            scan('/var/log', '系统日志');
+            scan('/root/.pm2/logs', 'PM2 日志');
+            scan('/var/www', '站点日志');
             rows.sort((a, b) => b.mtime - a.mtime);
             return JSON.stringify(rows.slice(0, 60));
         }
     },
     'fail2ban.ban': {
-        validate: (p) => /^[a-zA-Z0-9_.-]{1,40}$/.test(String(p.jail || '')) && /^[0-9a-fA-F.:]{3,45}$/.test(String(p.ip || '')),
+        validate: (p) => JAIL_RE.test(String(p.jail || '')) && IP_RE.test(String(p.ip || '')),
         run: async (p) => {
-            const out = await sh(`fail2ban-client set ${p.jail} banip ${p.ip} 2>&1`, 20000);
-            return out.trim() || '已执行封禁';
+            const r = await run('fail2ban-client', ['set', String(p.jail), 'banip', String(p.ip)], { timeout: 20000 });
+            return (r.stdout || r.stderr || '').trim() || (r.ok ? '已执行封禁' : '执行失败');
         }
     },
     'fail2ban.unban': {
-        validate: (p) => /^[a-zA-Z0-9_.-]{1,40}$/.test(String(p.jail || '')) && /^[0-9a-fA-F.:]{3,45}$/.test(String(p.ip || '')),
+        validate: (p) => JAIL_RE.test(String(p.jail || '')) && IP_RE.test(String(p.ip || '')),
         run: async (p) => {
-            const out = await sh(`fail2ban-client set ${p.jail} unbanip ${p.ip} 2>&1`, 20000);
-            return out.trim() || '已执行解封';
+            const r = await run('fail2ban-client', ['set', String(p.jail), 'unbanip', String(p.ip)], { timeout: 20000 });
+            return (r.stdout || r.stderr || '').trim() || (r.ok ? '已执行解封' : '执行失败');
         }
+    },
+    'fail2ban.jail': {
+        validate: (p) => JAIL_RE.test(String(p.jail || 'sshd')) && PROF_IS_ROOT(),
+        run: async (p) => fail2banJail(p)
+    },
+    'ssh.harden': {
+        validate: (p) => {
+            if (Number(p.port) && !(Number(p.port) >= 1 && Number(p.port) <= 65535)) return false;
+            return ['yes', 'no', 'prohibit-password', 'forced-commands-only'].includes(String(p.permitRootLogin || 'prohibit-password'));
+        },
+        run: async (p) => sshHarden(p)
+    },
+    'ssh.confirm': {
+        validate: () => true,
+        run: async () => sshConfirm()
     },
     'file.list': {
         validate: (p) => safeFilePath(p.path || '/var/www', { allowRootDir: true }) !== null,
@@ -551,20 +869,19 @@ const ACTIONS = {
         run: async (p) => {
             const file = safeFilePath(p.path);
             if (!file) return '路径不在允许范围内';
-            let st;
-            try {
-                st = fs.statSync(file);
-            } catch (e) {
-                return '读取失败：' + e.message;
-            }
-            if (st.isDirectory()) return '这是一个目录，请先进入目录';
+            const st = fs.statSync(file);
+            const offset = Math.max(Number(p.offset) || 0, 0);
             const maxBytes = Math.min(Math.max(Number(p.maxBytes) || 262144, 1024), 1048576);
+            const len = Math.min(Math.max(st.size - offset, 0), maxBytes);
+            const buf = Buffer.alloc(len);
             const fd = fs.openSync(file, 'r');
-            const buf = Buffer.alloc(Math.min(st.size, maxBytes));
-            fs.readSync(fd, buf, 0, buf.length, 0);
-            fs.closeSync(fd);
+            try {
+                fs.readSync(fd, buf, 0, len, offset);
+            } finally {
+                fs.closeSync(fd);
+            }
             if (isBinary(buf)) return '__BINARY__:' + file;
-            return buf.toString('utf8');
+            return JSON.stringify({ path: file, size: st.size, offset, bytes: len, eof: offset + len >= st.size, content: buf.toString('utf8') });
         }
     },
     'file.download': {
@@ -572,36 +889,78 @@ const ACTIONS = {
         run: async (p) => {
             const file = safeFilePath(p.path);
             if (!file) return JSON.stringify({ error: '路径不在允许范围内' });
-            let st;
+            const st = fs.statSync(file);
+            const chunk = 262144; // 256KB/片，分块回传避免心跳超时
+            const offset = Math.max(Number(p.offset) || 0, 0);
+            const len = Math.min(chunk, Math.max(st.size - offset, 0));
+            const buf = Buffer.alloc(len);
+            const fd = fs.openSync(file, 'r');
             try {
-                st = fs.statSync(file);
-            } catch (e) {
-                return JSON.stringify({ error: '读取失败：' + e.message });
+                fs.readSync(fd, buf, 0, len, offset);
+            } finally {
+                fs.closeSync(fd);
             }
-            if (st.isDirectory()) return JSON.stringify({ error: '目录不能下载' });
-            if (st.size > 1048576) return JSON.stringify({ error: `文件 ${(st.size / 1048576).toFixed(1)}MB 超过 1MB 下载限制` });
-            const buf = fs.readFileSync(file);
-            return JSON.stringify({ name: path.basename(file), size: st.size, base64: buf.toString('base64') });
+            return JSON.stringify({
+                name: path.basename(file),
+                size: st.size,
+                offset,
+                bytes: len,
+                eof: offset + len >= st.size,
+                base64: buf.toString('base64')
+            });
         }
     },
     'system.info': {
         validate: () => true,
         run: async () => {
-            const [u, d, f] = await Promise.all([sh('uptime'), sh('df -h /'), sh('free -m')]);
-            return [u, d, f].join('\n').slice(0, 20000);
+            const [uname, df, freeOut] = await Promise.all([run('uname', ['-a']), run('df', ['-h', '/']), run('free', ['-m'])]);
+            const mem = memory();
+            return [
+                uname.stdout.trim(),
+                '',
+                df.stdout.trim(),
+                '',
+                freeOut.stdout.trim(),
+                '',
+                `profile: ${PROFILE.pretty} / init=${PROFILE.init} / node=${process.version}`,
+                `memory: ${mem.usedMb}/${mem.totalMb} MB (${mem.pct}%)`
+            ]
+                .join('\n')
+                .slice(0, 20000);
         }
     }
 };
 
+/** 判断是否以 root 运行（改配置类动作需要） */
+function PROF_IS_ROOT() {
+    try {
+        return typeof process.getuid === 'function' ? process.getuid() === 0 : false;
+    } catch {
+        return false;
+    }
+}
+
 async function runAction(action) {
     const def = ACTIONS[action.type];
     if (!def) return { ok: false, output: `动作类型不在白名单: ${action.type}` };
-    if (!def.validate(action.params || {})) return { ok: false, output: '参数未通过本地白名单校验' };
+    let params = action.params || {};
+    if (typeof params === 'string') {
+        try {
+            params = JSON.parse(params);
+        } catch {
+            return { ok: false, output: '参数不是合法 JSON' };
+        }
+    }
+    try {
+        if (!def.validate(params)) return { ok: false, output: '参数未通过本地白名单校验' };
+    } catch (e) {
+        return { ok: false, output: '参数校验异常：' + e.message };
+    }
     // 时间戳新鲜度（防止重放）
     const age = Date.now() - Number(action.createdAt || 0);
-    if (!Number.isFinite(age) || age > 120000) return { ok: false, output: '动作已过期（超过 2 分钟）' };
+    if (!Number.isFinite(age) || age < -60000 || age > 120000) return { ok: false, output: '动作已过期（超过 2 分钟）' };
     try {
-        const output = await def.run(action.params || {});
+        const output = await def.run(params);
         return { ok: true, output: String(output || '完成').slice(0, 200000) };
     } catch (e) {
         return { ok: false, output: '执行失败: ' + (e && e.message ? e.message : String(e)) };
@@ -619,15 +978,15 @@ async function main() {
     const master = String(cfg.master).replace(/\/+$/, '');
     let state = readJson(STATE_PATH) || {};
 
-    log(`Agent ${VERSION} 启动，主控 ${master}，主机 ${os.hostname()}`);
+    log(`Agent ${VERSION} 启动，主控 ${master}，主机 ${os.hostname()}，profile=${PROFILE.pretty}/${PROFILE.init}`);
 
     if (!state.serverId) {
-        log('未注册，正在注册…');
         const info = await collect();
         const res = await request(master, 'POST', '/api/agent/register', cfg.token, {
             hostname: os.hostname(),
             os: info.os,
-            agentVersion: VERSION
+            agentVersion: VERSION,
+            addresses: info.netAddr
         });
         if (!res.ok || !res.json || !res.json.serverId) {
             log('注册失败：' + (res.json && res.json.error ? res.json.error : res.text || res.status || res.error));
@@ -642,13 +1001,11 @@ async function main() {
     const interval = Math.max(5000, Math.min(Number(state.intervalMs) || 10000, 60000));
     let consecutiveFails = 0;
 
-    const tick = async () => {
+    /* 指标上报循环 */
+    const reportTick = async () => {
         try {
             const metrics = await collect();
-            const res = await request(master, 'POST', '/api/agent/report', token, {
-                serverId: state.serverId,
-                metrics
-            });
+            const res = await request(master, 'POST', '/api/agent/report', token, { serverId: state.serverId, metrics });
             if (!res.ok) {
                 consecutiveFails++;
                 log(`上报失败(${consecutiveFails})：` + (res.status ? 'HTTP ' + res.status : res.error || 'unknown'));
@@ -664,26 +1021,40 @@ async function main() {
             } else {
                 if (consecutiveFails > 0) log('上报恢复正常');
                 consecutiveFails = 0;
-                // 同一次响应里返回待执行动作，省一次请求
+                // 兼容旧主控：上报响应里也可能带动作
                 const actions = (res.json && res.json.actions) || [];
-                for (const action of actions) {
-                    log(`执行动作 ${action.id} ${action.type}`);
-                    const result = await runAction(action);
-                    await request(master, 'POST', '/api/agent/action-result', token, {
-                        serverId: state.serverId,
-                        actionId: action.id,
-                        ok: result.ok,
-                        output: result.output
-                    });
-                }
+                for (const action of actions) await executeAndReport(action, token, master, state);
             }
         } catch (e) {
-            log('tick 异常：' + (e && e.stack ? e.stack : e));
+            log('上报异常：' + (e && e.stack ? e.stack : e));
         }
-        setTimeout(tick, interval);
+        setTimeout(reportTick, interval);
     };
 
-    tick();
+    /* 命令通道：长轮询，动作到达即执行（延迟 < 1s） */
+    let commandBackoff = 1000;
+    const commandLoop = async () => {
+        for (;;) {
+            let res;
+            try {
+                res = await request(master, 'GET', `/api/agent/commands?wait=25&sid=${state.serverId}`, token, null, 35000);
+            } catch (e) {
+                res = { ok: false, error: e.message };
+            }
+            if (res.ok && res.json) {
+                commandBackoff = 1000;
+                const actions = res.json.actions || [];
+                for (const action of actions) await executeAndReport(action, token, master, state);
+            } else {
+                log(`命令通道异常(${res.status || res.error || 'unknown'})，${Math.round(commandBackoff / 1000)}s 后重试`);
+                await sleep(commandBackoff);
+                commandBackoff = Math.min(commandBackoff * 2, 30000);
+            }
+        }
+    };
+
+    reportTick();
+    commandLoop();
 
     for (const sig of ['SIGTERM', 'SIGINT']) {
         process.on(sig, () => {
@@ -695,4 +1066,20 @@ async function main() {
     process.on('unhandledRejection', (e) => log('未处理 Promise：' + String(e)));
 }
 
-main();
+async function executeAndReport(action, token, master, state) {
+    log(`执行动作 ${action.id} ${action.type}`);
+    const result = await runAction(action);
+    await request(master, 'POST', '/api/agent/action-result', token, {
+        serverId: state.serverId,
+        actionId: action.id,
+        ok: result.ok,
+        output: result.output
+    });
+}
+
+if (require.main === module) {
+    main();
+} else {
+    // 被测试脚本 require 时只导出内部函数，不启动主循环
+    module.exports = { ACTIONS, safeUnit, safeFilePath, tailFile, run, isBinary, netAddresses, detectProfile, VERSION };
+}

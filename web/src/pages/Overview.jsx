@@ -75,6 +75,7 @@ export default function Overview({ servers, stats, onOpen, refresh, toast }) {
                                     <div className="node-name">{s.label || s.hostname}</div>
                                     <div className="node-meta">
                                         {s.os || '—'} · 心跳 {timeAgo(s.lastSeenAt)}
+                                        {s.ipPublic || s.ipInternal ? ` · ${s.ipPublic || s.ipInternal}` : ''}
                                     </div>
                                 </div>
                                 <span className={`pill ${s.status === 'online' ? 'is-online' : 'is-offline'}`}>{s.status === 'online' ? '在线' : '离线'}</span>

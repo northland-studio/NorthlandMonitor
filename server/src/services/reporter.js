@@ -8,27 +8,22 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const nodemailer = require('nodemailer');
 const { db, getSetting, setSetting } = require('../db');
+const mailer = require('./mailer');
+const { parseEmails } = require('../lib/emails');
 
 const WEB_DIR = path.join(__dirname, '..', '..', '..', 'web', 'dist');
 const DAY_MS = 86400000;
 
-function transport() {
-    const host = getSetting('smtp.host');
-    const port = Number(getSetting('smtp.port') || 465);
-    const user = getSetting('smtp.user');
-    const pass = getSetting('smtp.pass');
-    if (!host || !user || !pass) return null;
-    return nodemailer.createTransport({ host, port, secure: port === 465, auth: { user, pass } });
+/** 收件人：report.recipients 优先，留空回退 notify.emails */
+function recipients() {
+    const raw = String(getSetting('report.recipients') || '').trim() || String(getSetting('notify.emails') || '').trim();
+    return parseEmails(raw);
 }
 
-function recipients() {
-    const raw = String(getSetting('report.recipients') || getSetting('notify.emails') || '').trim();
-    return raw
-        .split(/[,;\s]+/)
-        .map((s) => s.trim())
-        .filter((s) => /^[^@\s]+@[^@\s]+$/.test(s));
+/** 本地日期 YYYY-MM-DD（UTC 会让 0-8 点的日报判定错位并反复重发） */
+function localDateKey(d = new Date()) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function escapeHtml(v) {
@@ -117,7 +112,7 @@ function miniBar(label, pct, text) {
     </tr>`;
 }
 
-function nodeCard(s) {
+function nodeCard(s, weekly = false) {
     const online = s.status === 'online';
     const badge = online
         ? '<span style="display:inline-block;padding:2px 8px;border-radius:10px;background:#e6f8f0;color:#0f8f60;font-size:10px">在线</span>'
@@ -145,7 +140,7 @@ function nodeCard(s) {
             ${miniBar('磁盘', s.disk, s.diskUsed != null ? `${fmtBytes(s.diskUsed)} / ${fmtBytes(s.diskTotal)}` : '—')}
           </table>
           <div style="margin-top:8px;font-size:10.5px;color:#7c8aa5">
-            近${s.days || 1 === 1 ? '24 小时' : '7 天'}均值：CPU ${s.cpuAvg ?? '—'}% · 内存 ${s.memAvg ?? '—'}%
+            近${weekly ? '7 天' : '24 小时'}均值：CPU ${s.cpuAvg ?? '—'}% · 内存 ${s.memAvg ?? '—'}%
             &nbsp;|&nbsp; 峰值：CPU ${s.cpuMax ?? '—'}% · 内存 ${s.memMax ?? '—'}%
           </div>
           ${failed}
@@ -165,7 +160,7 @@ function renderHtml(sum, { weekly }) {
 
     const cards = [];
     for (let i = 0; i < sum.servers.length; i += 2) {
-        const pair = sum.servers.slice(i, i + 2).map(nodeCard).join('');
+        const pair = sum.servers.slice(i, i + 2).map((s) => nodeCard(s, weekly)).join('');
         cards.push(`<tr>${pair}${sum.servers.length % 2 === 1 && i + 1 === sum.servers.length - 1 ? '<td width="50%" style="padding:6px"></td>' : ''}</tr>`);
     }
 
@@ -290,41 +285,60 @@ function reportLogoAttachment() {
     }
 }
 
-async function sendReport({ force = false } = {}) {
+async function sendReport({ force = false, to } = {}) {
     const enabled = String(getSetting('report.enabled') || '1') === '1';
     if (!enabled && !force) return { ok: false, error: '报告未启用' };
 
-    const to = recipients();
-    if (!to.length) return { ok: false, error: '未配置收件人（设置 → 定时日报）' };
+    const list = to ? parseEmails(to) : recipients();
+    if (!list.length) return { ok: false, error: '未配置收件人（设置 → 定时日报）' };
 
     const weekly = String(getSetting('report.frequency') || 'daily') === 'weekly';
     const sum = collectSummary(weekly ? 7 : 1);
-    const tx = transport();
-    if (!tx) {
-        console.log('[report] SMTP 未配置，报告跳过');
-        return { ok: false, error: 'SMTP 未配置' };
+
+    const cfg = mailer.smtpConfig();
+    if (!cfg.ready) {
+        console.log('[report] SMTP 未配置，报告跳过：缺少 ' + cfg.missing.join('、'));
+        return { ok: false, error: 'SMTP 未配置完整：缺少 ' + cfg.missing.join('、') };
     }
 
     const att = reportLogoAttachment();
     const online = sum.servers.filter((s) => s.status === 'online').length;
     const tag = weekly ? '周报' : '日报';
-    try {
-        const info = await tx.sendMail({
-            from: `"北域监控" <${getSetting('smtp.user')}>`,
-            to: to.join(','),
-            subject: `【北域工作台】服务器${tag} · ${new Date().toLocaleDateString('zh-CN')}（${online}/${sum.servers.length} 在线，${sum.alerts.length} 条告警）`,
-            text: renderText(sum, { weekly }),
-            html: renderHtml(sum, { weekly }),
-            attachments: att ? [att] : []
-        });
-        setSetting('report.lastSentDate', new Date().toISOString().slice(0, 10));
+    const r = await mailer.sendMail({
+        to: list,
+        subject: `【北域工作台】服务器${tag} · ${new Date().toLocaleDateString('zh-CN')}（${online}/${sum.servers.length} 在线，${sum.alerts.length} 条告警）`,
+        text: renderText(sum, { weekly }),
+        html: renderHtml(sum, { weekly }),
+        attachments: att ? [att] : [],
+        kind: 'report',
+        ref: weekly ? 'weekly' : 'daily'
+    });
+
+    if (r.ok) {
+        setSetting('report.lastSentDate', localDateKey());
         setSetting('report.lastSentAt', Date.now());
-        console.log(`[report] ${tag}已发送：${to.join(',')}（${info.messageId || 'ok'}）`);
-        return { ok: true, to: to.join(','), frequency: weekly ? 'weekly' : 'daily', weekly };
-    } catch (e) {
-        console.error('[report] 发送失败：', e.message);
-        return { ok: false, error: e.message };
+        console.log(`[report] ${tag}已发送：${r.sent} 成功 / ${r.failed} 失败`);
+        return {
+            ok: true,
+            to: list.join(', '),
+            sent: r.sent,
+            failed: r.failed,
+            results: r.results,
+            frequency: weekly ? 'weekly' : 'daily',
+            weekly
+        };
     }
+    return { ok: false, error: r.error || '发送失败', results: r.results };
+}
+
+/** ISO 周编号（跨年边界也正确） */
+function isoWeekKey(date = new Date()) {
+    const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+    const dayNum = d.getUTCDay() || 7;
+    d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+    const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+    const week = Math.ceil(((d - yearStart) / DAY_MS + 1) / 7);
+    return `${d.getUTCFullYear()}-W${String(week).padStart(2, '0')}`;
 }
 
 /** 每分钟检查：到点且该周期未发送则发送 */
@@ -337,21 +351,19 @@ async function tick() {
 
     const weekly = String(getSetting('report.frequency') || 'daily') === 'weekly';
     if (weekly) {
-        const weekday = Number(getSetting('report.weekday') || 1); // 1=周一
+        const weekday = Number(getSetting('report.weekday') || 1); // 1=周一 … 7=周日
         const iso = now.getDay() === 0 ? 7 : now.getDay();
         if (iso !== weekday) return;
-        // 本周是否已发送
-        const weekKey = `${now.getFullYear()}-W${String(Math.ceil((((now - new Date(now.getFullYear(), 0, 1)) / DAY_MS) + new Date(now.getFullYear(), 0, 1).getDay() + 1) / 7)).padStart(2, '0')}`;
+        const weekKey = isoWeekKey(now);
         if (getSetting('report.lastSentWeek') === weekKey) return;
         const r = await sendReport();
         if (r.ok) setSetting('report.lastSentWeek', weekKey);
         return;
     }
 
-    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    const sentDate = getSetting('report.lastSentDate') || '';
-    if (sentDate.slice(0, 10) === today) return;
+    const today = localDateKey(now);
+    if (String(getSetting('report.lastSentDate') || '').slice(0, 10) === today) return;
     await sendReport();
 }
 
-module.exports = { sendReport, tick, collectSummary, renderHtml, recipients };
+module.exports = { sendReport, tick, collectSummary, renderHtml, renderText, recipients, localDateKey, isoWeekKey };

@@ -14,6 +14,7 @@ Northland Studio 的多服务器监控与运维面板。采用「主控 + Agent�
 - 线上入口：<https://monitor.xuanjian.top>
 - 主控部署：Linux 服务器，Node.js + Express + SQLite，nginx 反向代理
 - 接入节点：HK 主控机、115 Web 服务器、群机器人服务器
+- 当前版本：**v2.1.0**（2026-12-10，安全加固 + 邮件链路重写 + 节点管理 + 对象存储）
 
 ## 功能
 
@@ -22,7 +23,9 @@ Northland Studio 的多服务器监控与运维面板。采用「主控 + Agent�
 | 节点总览 | CPU / 内存 / 磁盘 / 网络 / 负载 / PM2 / systemd 实时状态，10 秒刷新 |
 | 单机详情 | 1 小时至 30 天趋势曲线、进程 Top、systemd 服务列表、fail2ban 状态 |
 | 日志查看 | 自动枚举各节点系统日志、PM2 日志、站点日志，支持查看末尾 100 / 200 / 500 行 |
-| 文件管理 | 只读浏览白名单目录，查看文本与下载不超过 1 MB 的文件，带路径面包屑 |
+| 文件管理 | 只读浏览白名单目录，查看文本与分块下载大文件（256 KB 分片，单文件上限 2 GB） |
+| 对象存储 | 七牛云子账号接入，桶由账号实时列举（不写死桶名），前缀过滤、批量软删除到 `_trash/`、CDN 刷新 |
+| 节点管理 | 重命名 / 分组 / 标签 / 备注、凭证轮换、软删除，7 秒长轮询命令通道下发动作 |
 | Fail2ban | 封禁统计与封禁 IP 列表，点击 IP 发起解封；手动封禁 / 解封需审批 |
 | 远程操作 | 重启 systemd 服务、重启 PM2 进程、清理旧文件、查看系统概览 |
 | 告警 | CPU / 内存 / 磁盘 / 负载 / 服务失败 / 节点离线阈值，邮件通知与冷却去重 |
@@ -87,6 +90,18 @@ pm2 start src/index.js --name monitor-v2
 
 首次启动会按 `SEED_OPERATORS` 初始化运维账号，`SEED_ADMIN_EMAIL` 指定管理员邮箱。
 
+### 自检（部署后先跑这三条）
+
+```bash
+cd server
+npm run test:guard     # Agent 白名单 / 命令注入回归（39 项）
+npm run test:smoke     # 主控 API 冒烟（43 项，使用临时库，不碰生产数据）
+npm run mail:diagnose  # 邮件链路体检：配置完整性 + 最近发信记录
+```
+
+`mail:diagnose` 支持 `--verify`（做一次 SMTP 握手）与 `--send a@b.com`（实发一封）。
+邮件发不出去时优先看它输出的「缺少：……」与 `mail_log` 表记录——每条发信（成功与失败）都会落库。
+
 ### 接入新节点
 
 1. 登录面板，进入「添加节点」，点击「生成安装命令」
@@ -123,14 +138,20 @@ Agent 安装位置与运行信息：
 | `alert.cooldownSeconds` | 600 | 同类告警冷却时间 |
 | `metric.reportIntervalMs` | 10000 | Agent 采集与上报间隔 |
 | `metric.retentionDays` | 30 | 指标保留天数 |
-| `smtp.host` / `smtp.port` | - | SMTP 服务器与端口 |
-| `smtp.user` / `smtp.pass` | - | SMTP 账号与授权码 |
-| `notify.emails` | - | 告警收件人（逗号分隔） |
+| `smtp.host` / `smtp.port` | `smtp.exmail.qq.com` / 465 | SMTP 服务器与端口（SSL） |
+| `smtp.user` / `smtp.pass` | - | SMTP 账号与授权码（密码加密落库） |
+| `smtp.from` | 空 | 发件人显示名，留空用账号本身 |
+| `notify.emails` | 空 | 告警收件人（逗号 / 分号 / 空白分隔均可） |
 | `report.enabled` | 1 | 是否启用定时报告 |
 | `report.frequency` | daily | `daily` 日报 / `weekly` 周报 |
 | `report.weekday` | 1 | 周报发送日，1 为周一 |
 | `report.hour` | 9 | 发送时间（0-23 点） |
 | `report.recipients` | 空 | 报告收件人，留空回退 `notify.emails` |
+| `qiniu.ak` / `qiniu.sk` | 空 | 七牛子账号密钥（AES-256-GCM 加密落库，接口只回显 `******`） |
+| `qiniu.domain` | 空 | 七牛加速域名，用于生成下载 URL 与 CDN 刷新 |
+| `qiniu.bucketPrefix` | `northland-` | 桶名前缀过滤，留空则列出账号全部桶 |
+| `security.sshRollbackMinutes` | 10 | SSH 加固后的自动回滚倒计时（分钟） |
+| `security.requireApproval` | 1 | 破坏性动作是否需要审批（1 需要 / 0 直通，直通同样写审计） |
 
 环境变量（`server/.env`）：
 
@@ -140,8 +161,13 @@ Agent 安装位置与运行信息：
 | `DB_FILE` | SQLite 文件路径 |
 | `SEED_OPERATORS` | 首次启动初始化的运维邮箱，逗号分隔 |
 | `SEED_ADMIN_EMAIL` | 管理员邮箱（level 2） |
-| `SMTP_*` / `NOTIFY_EMAILS` | 邮件通道默认值 |
+| `SMTP_*` / `NOTIFY_EMAILS` | 邮件通道首次播种值 |
+| `REPORT_RECIPIENTS` | 报告收件人首次播种值 |
+| `SECRET_KEY` / `SECRET_KEY_FILE` | 落库敏感字段的加密主密钥（缺省自动生成 `server/data/.secret`） |
+| `QINIU_AK` / `QINIU_SK` / `QINIU_DOMAIN` / `QINIU_BUCKET_PREFIX` | 七牛首次播种值 |
 | `COOKIE_SECURE` | 生产为 1；本地 http 调试可设为 0 |
+
+> 迁移服务器时务必一并迁移 `SECRET_KEY`（或 `data/.secret`），否则库里的 SMTP 密码与七牛密钥无法解密。
 
 ## 目录结构
 
@@ -151,20 +177,26 @@ NorthlandMonitor/
 │   └── agent.js                # 单文件 Agent（零第三方依赖）
 ├── server/
 │   ├── src/
-│   │   ├── index.js            # Express 主控入口、静态资源与定时任务
-│   │   ├── db.js               # 表结构、默认配置
+│   │   ├── index.js            # Express 主控入口、安全头、静态资源与定时任务
+│   │   ├── db.js               # 连接、默认配置、敏感字段加解密
+│   │   ├── migrations.js       # 基于 PRAGMA user_version 的迁移（v1→v4）
 │   │   ├── auth.js             # 邮箱验证码登录、会话、权限实时校验
-│   │   ├── routes/agent.js     # Agent 注册 / 上报 / 动作结果
+│   │   ├── lib/                # emails / secret(AES-GCM) / ratelimit
+│   │   ├── routes/agent.js     # Agent 注册 / 上报 / 长轮询命令 / 动作结果
 │   │   ├── routes/api.js       # 面板 API
 │   │   └── services/
+│   │       ├── mailer.js       # 统一发信（逐收件人单发 + mail_log）
 │   │       ├── alerter.js      # 阈值告警与邮件通知
-│   │       └── reporter.js     # 定时报告（日报 / 周报）
+│   │       ├── reporter.js     # 定时报告（日报 / 周报）
+│   │       └── qiniu.js        # 七牛列举 / 软删除 / 签名下载 / CDN 刷新
+│   ├── test/                   # agent-guard.cjs（注入回归）、smoke.cjs（API 冒烟）
+│   ├── scripts/mail-diagnose.cjs
 │   ├── install/agent.sh        # 一键安装脚本
 │   └── install/agent.js        # 下发的 Agent 副本
 ├── web/
 │   ├── src/
 │   │   ├── App.jsx             # 路由与布局
-│   │   ├── pages/              # 总览、详情、告警、添加节点、设置
+│   │   ├── pages/              # 总览、详情、告警、添加节点、对象存储、设置
 │   │   ├── components/         # 图表、图标、Toast
 │   │   ├── lib/api.js          # 请求封装与格式化
 │   │   └── styles/             # 基础、品牌、精修、侧栏、文件页样式
@@ -180,9 +212,11 @@ NorthlandMonitor/
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/api/agent/register` | 注册节点（一次性 Token） |
-| POST | `/api/agent/report` | 上报指标，返回待执行动作 |
-| POST | `/api/agent/action-result` | 回传动作执行结果 |
+| POST | `/api/agent/register` | 注册节点（一次性 Token），回传 `commandPoll` 能力位 |
+| POST | `/api/agent/report` | 上报指标（兼容旧版：同时返回待执行动作） |
+| POST | `/api/agent/heartbeat` | 轻量心跳 |
+| GET | `/api/agent/commands?wait=25` | 长轮询领取动作（原子领取，3 分钟未回传自动置失败） |
+| POST | `/api/agent/action-result` | 回传动作执行结果（幂等） |
 
 ### 面板
 
@@ -194,7 +228,13 @@ NorthlandMonitor/
 | GET | `/api/servers` | 节点列表与最新指标 |
 | GET | `/api/servers/:id/metrics` | 指标趋势（按小时区间） |
 | GET | `/api/servers/:id/detail` | 节点详情（含进程、服务、fail2ban） |
-| PATCH | `/api/servers/:id` | 重命名节点 / 备注 |
+| PATCH | `/api/servers/:id` | 改名称 / 分组 / 标签 / 备注 / 启用状态 |
+| POST | `/api/servers/:id/rotate-token` | 轮换节点凭证（旧凭证立即失效） |
+| DELETE | `/api/servers/:id` | 软删除节点（历史指标保留） |
+| POST | `/api/servers/batch` | 批量改分组 / 标签 / 启用状态 |
+| GET | `/api/mail/status` / `POST /api/mail/test` | 邮件通道状态 / 发送测试邮件 |
+| GET | `/api/storage/buckets` / `/objects` | 七牛桶列表 / 对象列表（前缀 + marker 分页） |
+| POST | `/api/storage/delete` / `purge-cdn` | 软删除到 `_trash/` / 刷新 CDN |
 | POST | `/api/install-tokens` | 生成一次性安装命令 |
 | GET / POST | `/api/actions` | 动作列表 / 提交动作 |
 | POST | `/api/actions/:id/approve` / `reject` | 审批动作 |
@@ -211,9 +251,12 @@ NorthlandMonitor/
 | --- | --- |
 | `service.restart` / `start` / `stop` | `xuanjian-group-bot`、`napcat`、`nginx`、`mysql`、`redis`、`docker`、`fail2ban`、`xuanjian-*` |
 | `pm2.restart` | `xuanjian-guild`、`monitor`、`zhuopu`、`beiyu`、`nork`、`northbooker`、`xuanjian-notice`、`napcat` |
-| `fail2ban.ban` / `unban` | jail 名与 IP 需通过正则校验 |
+| `fail2ban.ban` / `unban` | jail 名与 IP 需通过正则校验（精确白名单） |
+| `fail2ban.jail` | 写 `jail.d/northland-<jail>.local` 的 `BEGIN/END northland-managed` 标记块并 reload |
+| `ssh.harden` | 写 `sshd_config.d/99-northland.conf`，`sshd -t` 校验失败立即回滚；成功后 10 分钟自动回滚，需在面板「确认」取消 |
+| `ssh.confirm` | 取消 SSH 自动回滚（确认新配置可用） |
 | `log.list` / `log.tail` | `/var/log/`、`/var/www/`、`/opt/`、`/root/.pm2/logs/` |
-| `file.list` / `file.read` / `file.download` | `/var/www/`、`/var/log/`、`/opt/`、`/root/`、`/etc/nginx/`、`/srv/`、`/home/`、`/tmp/`，下载不超过 1 MB |
+| `file.list` / `file.read` / `file.download` | `/var/www/`、`/var/log/`、`/opt/`、`/root/`、`/etc/nginx/`、`/srv/`、`/home/`、`/tmp/`、`/var/lib/`；下载按 256 KB 分块，单文件上限 2 GB |
 | `disk.cleanup` | `/var/beifen/`、`/opt/minecraft-backups/`、`/tmp/` |
 | `system.info` | 任意节点 |
 
@@ -222,12 +265,15 @@ NorthlandMonitor/
 ## 安全设计
 
 - Agent 不开放入站端口，仅主动出站 HTTPS
-- 注册 Token 一次性、限时、用过即废；每节点独立 Token，主控只存哈希
-- Agent 侧对动作做三重校验：类型白名单、参数白名单、时间戳新鲜度（2 分钟内）
+- 注册 Token 一次性、限时、用过即废；每节点独立 Token，主控只存哈希，支持轮换与吊销
+- **Agent 侧所有外部命令走 `execFile(file, args[])`，绝不经过 shell**；服务名、PM2 进程名、fail2ban jail、IP 均为精确白名单集合匹配；日志与文件读取改为纯 `fs` 实现
+- 动作带时间戳新鲜度校验（防重放），长轮询领取用 `UPDATE ... WHERE status='approved'` 原子领取，3 分钟未回传自动置失败
 - 文件与日志访问使用 `realpath` 解析后校验前缀，拒绝 `..` 与空字节
-- 登录仅限运维名单内邮箱，验证码 10 分钟有效、最多 5 次尝试，会话 24 小时 HttpOnly Cookie
-- 权限与姓名实时读取数据库，名单调整后无需重新登录即生效
-- 主控仅监听 `127.0.0.1`，对外由 nginx 提供 HTTPS
+- 登录仅限运维名单内邮箱；**名单内外响应完全一致**（防账号枚举）；验证码 10 分钟有效、最多 5 次尝试，发送侧同 IP / 同邮箱双维度限流
+- SMTP 密码与七牛 AK/SK 以 AES-256-GCM 加密落库，接口只回显 `******`；主密钥不落库
+- 审批 / 驳回 / 删除等管理动作一律 `requireAdmin`，且校验动作当前状态（不能改写已完成动作）；系统始终要求至少一名管理员
+- 指标趋势查询走 SQL 分桶聚合，永不把全量行读进内存
+- 主控默认仅监听 `127.0.0.1`，对外由 nginx 提供 HTTPS；`trust proxy` 只信任回环地址；健康检查不泄露内部路径
 
 ## 运维命令
 
@@ -236,6 +282,12 @@ NorthlandMonitor/
 pm2 status monitor-v2
 pm2 logs monitor-v2 --lines 100
 curl -s https://<主控域名>/api/health
+
+# 邮件发不出去时先跑这个（配置完整性 + 最近发信记录）
+cd /var/www/monitor-v2/server && npm run mail:diagnose -- --verify
+
+# 自检
+npm run test:guard && npm run test:smoke
 
 # 任一节点
 systemctl status xuanjian-agent
@@ -262,6 +314,27 @@ npm run dev
 代码风格：服务端使用 CommonJS，前端使用 ES Module，两空格缩进，中文注释，提交信息使用中文 Conventional Commits。
 
 ## 变更记录
+
+### 2026-12-10 · v2.1.0
+
+安全与正确性（P0/P1 全修）：
+
+- 修复 Agent 命令注入（P0）：`service.restart` / `pm2.restart` / `log.tail` / `disk.cleanup` 曾把参数拼进 `sh -c`，低权账号可借只读动作直接 root RCE。现全部 `execFile` + 精确白名单 + 纯 `fs` 读写
+- 修复邮件告警全静默的四条根因：①前端正则写成 `/[,;\\s]+/` 会把含字母 `s` 的地址切坏；②默认 SMTP host 未落库且配置"只播种一次"；③收件人合并成一条 `to` 导致整批失败；④发信失败只打日志、无记录。现在有 `mailer.js` 统一发信、逐收件人单发、`mail_log` 表落库、面板测试按钮与 `scripts/mail-diagnose.cjs`
+- 修复日报时区错位导致的每分钟重复发送、周报"24 小时"文案恒真、`server.offline` 告警永不恢复、动作 `running` 永不回收
+- 审批 / 驳回改为管理员权限并校验动作状态；删除运维时保证至少保留一名管理员
+- 指标趋势改为 SQL 分桶聚合（2880 行不再全量进内存）；`GROUP BY CAST(ts/? AS INTEGER)` 修正 REAL 绑定导致的逐行分组
+- 登录接口消除账号枚举（名单内外响应一致）；验证码发送加双维度限流；畸形 Cookie 不再 500
+- 数据库引入 `PRAGMA user_version` 迁移框架（v1 基线 → v4 对象存储），启动不再依赖 `CREATE TABLE IF NOT EXISTS` 的隐式升级
+
+功能：
+
+- 节点管理：分组 / 标签 / 备注 / 启用、凭证轮换、软删除、批量操作
+- 命令通道改长轮询（`GET /api/agent/commands?wait=25`），动作秒级下发，不再等 10 秒上报周期
+- 文件下载支持 256 KB 分块（上限 2 GB），日志与目录读取改纯 `fs`，不再调用 shell
+- 新增 SSH 加固（写 `sshd_config.d/99-northland.conf` + `sshd -t` 校验 + 10 分钟 `systemd-run` 自动回滚 + 面板确认）与 fail2ban jail 管理
+- 新增对象存储页（七牛）：桶实时列举、前缀检索、批量软删除到 `_trash/`、签名下载、CDN 刷新
+- 新增 `server/test/agent-guard.cjs`（39 项注入回归）与 `server/test/smoke.cjs`（43 项 API 冒烟）
 
 ### 2026-10-30
 

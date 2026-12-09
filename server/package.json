@@ -1,12 +1,16 @@
 {
   "name": "xuanjian-monitor",
-  "version": "2.0.0",
-  "description": "玄剑工作室服务器统一监控面板（主控）",
+  "version": "2.1.0",
+  "description": "北域工作台 · 服务器统一监控面板（主控）",
   "main": "src/index.js",
   "type": "commonjs",
   "scripts": {
     "start": "node src/index.js",
-    "dev": "node src/index.js"
+    "dev": "node src/index.js",
+    "test": "node test/agent-guard.cjs && node test/smoke.cjs",
+    "test:guard": "node test/agent-guard.cjs",
+    "test:smoke": "node test/smoke.cjs",
+    "mail:diagnose": "node scripts/mail-diagnose.cjs"
   },
   "engines": {
     "node": ">=18"
