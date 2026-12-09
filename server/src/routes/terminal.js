@@ -37,6 +37,30 @@ function getTerminal(id) {
     return db.prepare('SELECT * FROM terminals WHERE id = ?').get(String(id || ''));
 }
 
+/**
+ * 清掉无 PTY 的 shell 产生的噪音：
+ * - OSC 标题序列（bash 会自己设窗口标题，形如 ESC ] 0 ; user@host: cwd BEL）
+ * - 其余 ANSI 转义（颜色/光标）
+ * - 作业控制告警（没有 tty 时 bash 必然抱怨，属于噪音）
+ * - 其余不可见控制字符
+ */
+function sanitizeShot(text) {
+    return String(text)
+        .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+        .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+        .replace(/\x1b[@-Z\\-_]/g, '')
+        .replace(/^bash: (?:无法设定终端进程组|此 shell 中无任务控制).*$\n?/gm, '')
+        .replace(/^bash: (?:cannot set terminal process group|no job control in this shell).*$\n?/gm, '')
+        .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+}
+
+/** 去掉 shell 回显出来的那行命令（我们自己已经打过 "$ cmd"） */
+function stripEcho(out, cmd) {
+    if (!cmd) return out;
+    const escaped = cmd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return String(out).replace(new RegExp('^\\s*' + escaped + '\\s*\\n'), '');
+}
+
 function appendChunk(terminalId, text, stream = 'out') {
     if (!text) return 0;
     const last = db.prepare('SELECT MAX(seq) AS s FROM terminal_chunks WHERE terminal_id = ?').get(terminalId);
@@ -45,7 +69,7 @@ function appendChunk(terminalId, text, stream = 'out') {
         terminalId,
         seq,
         stream,
-        String(text).slice(0, 100000),
+        stream === 'out' ? sanitizeShot(text).slice(0, 100000) : String(text).slice(0, 100000),
         Date.now()
     );
     db.prepare('UPDATE terminals SET last_at = ? WHERE id = ?').run(Date.now(), terminalId);
@@ -98,7 +122,7 @@ router.post('/terminals/:id/input', requireAuth, requireAdmin, async (req, res) 
     if (data.length > 8192) return res.status(413).json({ ok: false, error: '单行命令过长（上限 8 KB）' });
 
     const cmd = data.replace(/\n+$/, '');
-    appendChunk(t.id, cmd ? `\x1b[36m$ ${cmd}\x1b[0m\n` : '');
+    appendChunk(t.id, cmd ? `\x1b[36m$ ${cmd}\x1b[0m\n` : '', 'cmd');
     if (cmd) audit(req, 'terminal.exec', String(t.server_id), { id: t.id, cmd: cmd.slice(0, 500) });
 
     const r = await runAction({
@@ -114,7 +138,8 @@ router.post('/terminals/:id/input', requireAuth, requireAdmin, async (req, res) 
         appendChunk(t.id, `[执行失败] ${out.error || r.error || '节点无响应'}\n`, 'err');
         return res.status(502).json({ ok: false, error: out.error || r.error || '节点无响应', cursor: currentSeq(t.id) });
     }
-    if (out.out) appendChunk(t.id, out.out);
+    const body = out.out ? stripEcho(out.out, cmd) : '';
+    if (body) appendChunk(t.id, body);
     if (out.exit) {
         db.prepare("UPDATE terminals SET status = 'closed' WHERE id = ?").run(t.id);
         appendChunk(t.id, '\n[shell 已退出]\n', 'err');
@@ -143,7 +168,7 @@ router.get('/terminals/:id/output', requireAuth, async (req, res) => {
     const rows = db
         .prepare('SELECT seq, stream, data FROM terminal_chunks WHERE terminal_id = ? AND seq > ? ORDER BY seq LIMIT 200')
         .all(t.id, cursor);
-    const text = rows.map((r) => r.data).join('');
+    const text = sanitizeShot(rows.map((r) => r.data).join(''));
     res.json({
         ok: true,
         status: t.status,
@@ -194,4 +219,6 @@ function cleanupTerminals() {
 }
 
 module.exports = router;
+module.exports.sanitizeShot = sanitizeShot;
+module.exports.stripEcho = stripEcho;
 module.exports.cleanupTerminals = cleanupTerminals;

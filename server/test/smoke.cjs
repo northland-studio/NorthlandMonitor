@@ -296,6 +296,16 @@ async function main() {
     const auditCount = db.prepare("SELECT COUNT(*) c FROM audit WHERE action LIKE 'terminal.%' OR action LIKE 'ssh.%'").get().c;
     ok(auditCount >= 0, '终端与 SSH 操作走审计表（结构就绪）');
 
+    // 终端输出清洗：无 PTY 的 shell 会喷 OSC 标题、ANSI、作业控制告警
+    const { sanitizeShot, stripEcho } = require('../src/routes/terminal.js');
+    const noisy = '\x1b]0;root@h: /root\x07root@h:/root# \x1b[32mls\x1b[0m\nbash: 无法设定终端进程组 (9): 对设备不适当的 ioctl 操作\nbash: 此 shell 中无任务控制\nfile.txt\n';
+    const cleaned = sanitizeShot(noisy);
+    ok(!/\x1b/.test(cleaned), '终端清洗：去掉全部转义序列');
+    ok(!/无法设定终端进程组|无任务控制/.test(cleaned), '终端清洗：去掉作业控制告警');
+    ok(cleaned.includes('root@h:/root#') && cleaned.includes('file.txt'), '终端清洗：保留真实内容');
+    ok(stripEcho('ls\nfile.txt\n', 'ls') === 'file.txt\n', '终端清洗：去掉重复的命令回显');
+    ok(stripEcho('a.txt\n', 'ls') === 'a.txt\n', '终端清洗：无回显时原样返回');
+
     console.log(`\n结果：${pass} 通过 / ${fail} 失败\n`);
     try {
         fs.rmSync(TMP, { recursive: true, force: true });
