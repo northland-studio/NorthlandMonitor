@@ -325,13 +325,38 @@ function parseUnits(text) {
         .filter(Boolean);
 }
 
+/**
+ * 失败单元的「失效起点」。
+ * systemctl list-units 只给名字，没有时间；再对每个单元问一次 ActiveEnterTimestamp，
+ * 才能区分「刚刚坏掉」和「几个月前卸载软件留下的残留」——前者要吵醒人，后者只该记一笔。
+ */
+async function failedUnitDetail(units) {
+    const list = [];
+    for (const unit of units.slice(0, 20)) {
+        let since = null;
+        try {
+            const r = await run('systemctl', ['show', unit, '-p', 'ActiveEnterTimestamp', '-p', 'InactiveEnterTimestamp', '--value'], { timeout: 4000 });
+            const line = String(r.stdout || '')
+                .split('\n')
+                .map((s) => Date.parse(s.trim()))
+                .find((t) => Number.isFinite(t));
+            if (Number.isFinite(line)) since = line;
+        } catch {
+            /* 拿不到时间就当未知，交给上层按「未知＝按新失败处理」的保守策略 */
+        }
+        list.push({ unit, since });
+    }
+    return list;
+}
+
 async function systemdSummary() {
-    if (PROFILE.init !== 'systemd') return { kind: PROFILE.init, runningCount: 0, running: [], failed: [] };
+    if (PROFILE.init !== 'systemd') return { kind: PROFILE.init, runningCount: 0, running: [], failed: [], failedDetail: [] };
     const running = await out('systemctl', ['list-units', '--type=service', '--state=running', '--no-legend', '--no-pager']);
     const failedOut = await out('systemctl', ['list-units', '--type=service', '--state=failed', '--no-legend', '--no-pager']);
     const units = parseUnits(running);
     const failed = parseUnits(failedOut);
-    return { kind: 'systemd', runningCount: units.length, running: units.slice(0, 40), failed };
+    const failedDetail = failed.length ? await failedUnitDetail(failed) : [];
+    return { kind: 'systemd', runningCount: units.length, running: units.slice(0, 40), failed, failedDetail };
 }
 
 async function openrcSummary() {

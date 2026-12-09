@@ -36,6 +36,7 @@ const DEFAULT_SETTINGS = {
     'alert.loadPerCore': '2.5',
     'alert.offlineSeconds': '90',
     'alert.serviceFailed': '1',
+    'alert.serviceFailWindowHours': '24',
     'alert.cooldownSeconds': '600',
     'report.enabled': '1',
     'report.frequency': 'daily',

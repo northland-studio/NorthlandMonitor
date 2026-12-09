@@ -9,6 +9,7 @@ const ALERT_FIELDS = [
     ['alert.loadPerCore', '每核负载阈值', '2.5'],
     ['alert.offlineSeconds', '离线判定（秒）', '90'],
     ['alert.cooldownSeconds', '同类告警冷却（秒）', '600'],
+    ['alert.serviceFailWindowHours', '失败服务告警窗口（小时）', '24', '只有在这个时长内坏掉的服务才发告警，更早的算历史残留'],
     ['metric.retentionDays', '指标保留天数', '30'],
     ['metric.reportIntervalMs', '采集间隔（毫秒）', '10000']
 ];

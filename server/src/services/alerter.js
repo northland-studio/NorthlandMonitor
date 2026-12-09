@@ -130,14 +130,37 @@ function evaluate(server, metrics) {
     else resolve(server.id, 'load.high');
 
     if (String(getSetting('alert.serviceFailed') || '1') === '1') {
-        if (metrics.systemd && Array.isArray(metrics.systemd.failed) && metrics.systemd.failed.length)
-            push(
-                'service.failed',
-                'error',
-                `${label} 有 ${metrics.systemd.failed.length} 个 systemd 服务失败：${metrics.systemd.failed.slice(0, 3).join(', ')}`,
-                metrics.systemd.failed.length
-            );
-        else resolve(server.id, 'service.failed');
+        const failed = metrics.systemd && Array.isArray(metrics.systemd.failed) ? metrics.systemd.failed : [];
+        // 只有「窗口期内坏掉的」才值得吵醒人；几个月前卸载软件留下的残留在不少机器上永远清不掉
+        const hours = Math.max(1, Number(getSetting('alert.serviceFailWindowHours') || 24));
+        const windowMs = hours * 3600000;
+        const detail = Array.isArray(metrics.systemd && metrics.systemd.failedDetail) ? metrics.systemd.failedDetail : [];
+        const sinceOf = (unit) => {
+            const hit = detail.find((d) => d && d.unit === unit);
+            return hit && Number.isFinite(hit.since) ? hit.since : null;
+        };
+        const recent = failed.filter((unit) => {
+            const since = sinceOf(unit);
+            // 时间未知时按「新失败」处理，宁可多报一次也不要漏掉刚坏的服务
+            return since === null ? true : Date.now() - since <= windowMs;
+        });
+        const stale = failed.length - recent.length;
+        if (recent.length) {
+            const names = recent
+                .slice(0, 3)
+                .map((unit) => {
+                    const since = sinceOf(unit);
+                    return since === null ? unit : `${unit}（${new Date(since).toISOString().slice(5, 16).replace('T', ' ')} 起）`;
+                })
+                .join(', ');
+            const tail = stale > 0 ? `；另有 ${stale} 个为历史残留（超过 ${hours} 小时，可在节点上 reset-failed 清理）` : '';
+            push('service.failed', 'error', `${label} 近 ${hours} 小时有 ${recent.length} 个 systemd 服务失败：${names}${tail}`, recent.length);
+        } else if (failed.length) {
+            // 全是历史残留：不告警，但保留状态可见性
+            resolve(server.id, 'service.failed');
+        } else {
+            resolve(server.id, 'service.failed');
+        }
     }
 
     if (picked.length) notifyEmail(picked).catch(() => {});

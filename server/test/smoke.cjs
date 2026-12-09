@@ -302,9 +302,28 @@ async function main() {
     const cleaned = sanitizeShot(noisy);
     ok(!/\x1b/.test(cleaned), '终端清洗：去掉全部转义序列');
     ok(!/无法设定终端进程组|无任务控制/.test(cleaned), '终端清洗：去掉作业控制告警');
-    ok(cleaned.includes('root@h:/root#') && cleaned.includes('file.txt'), '终端清洗：保留真实内容');
+    ok(cleaned.includes('file.txt'), '终端清洗：保留真实内容');
+    ok(!cleaned.includes('root@h:/root#'), '终端清洗：抹掉重复的 shell 提示符');
     ok(stripEcho('ls\nfile.txt\n', 'ls') === 'file.txt\n', '终端清洗：去掉重复的命令回显');
     ok(stripEcho('a.txt\n', 'ls') === 'a.txt\n', '终端清洗：无回显时原样返回');
+
+    // systemd 失败告警：只报窗口期内坏掉的服务，历史残留不吵人
+    const alerter = require('../src/services/alerter.js');
+    const fakeServer = { id: serverId, hostname: 'smoke-node' };
+    const staleMs = Date.now() - 30 * 86400000;
+    alerter.evaluate(fakeServer, { systemd: { failed: ['old.service'], failedDetail: [{ unit: 'old.service', since: staleMs }] } });
+    const staleAlert = db.prepare("SELECT COUNT(*) c FROM alerts WHERE server_id = ? AND rule = 'service.failed' AND status = 'open'").get(serverId).c;
+    ok(staleAlert === 0, '历史失败残留不告警（30 天前坏的 old.service）');
+
+    const recentMs = Date.now() - 3600000;
+    alerter.evaluate(fakeServer, { systemd: { failed: ['new.service'], failedDetail: [{ unit: 'new.service', since: recentMs }] } });
+    const freshAlert = db.prepare("SELECT message FROM alerts WHERE server_id = ? AND rule = 'service.failed' AND status = 'open'").get(serverId);
+    ok(!!freshAlert, '近 1 小时坏掉的服务会告警');
+    ok(!!freshAlert && /近 24 小时/.test(freshAlert.message), '告警文案带窗口期说明');
+
+    alerter.evaluate(fakeServer, { systemd: { failed: [], failedDetail: [] } });
+    const cleared = db.prepare("SELECT COUNT(*) c FROM alerts WHERE server_id = ? AND rule = 'service.failed' AND status = 'open'").get(serverId).c;
+    ok(cleared === 0, '服务恢复正常后告警自动销掉');
 
     console.log(`\n结果：${pass} 通过 / ${fail} 失败\n`);
     try {
