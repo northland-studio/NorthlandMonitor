@@ -12,7 +12,12 @@
 'use strict';
 
 // 最先加载 .env（PORT / DB_FILE / SMTP 等配置）
-require('dotenv').config({ path: require('node:path').join(__dirname, '..', '.env') });
+// 测试场景用 MONITOR_SKIP_DOTENV=1 跳过，避免线上 .env 里的 SMTP / 运维名单污染断言
+if (process.env.MONITOR_SKIP_DOTENV !== '1') {
+    require('dotenv').config({
+        path: process.env.MONITOR_ENV_FILE || require('node:path').join(__dirname, '..', '.env'),
+    });
+}
 
 const path = require('node:path');
 const fs = require('node:fs');

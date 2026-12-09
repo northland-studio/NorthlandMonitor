@@ -22,7 +22,9 @@ function smtpConfig() {
     const user = String(getSetting('smtp.user') || '').trim();
     const pass = String(getSetting('smtp.pass') || '');
     const fromName = '北域监控';
-    const fromAddr = String(getSetting('smtp.from') || '').trim() || user;
+    // smtp.from 允许两种写法：纯地址（补显示名）或已带显示名的完整地址（原样使用）
+    const fromRaw = String(getSetting('smtp.from') || '').trim();
+    const fromAddr = fromRaw && !fromRaw.includes('<') ? fromRaw : fromRaw || user;
     const missing = [];
     if (!host) missing.push('smtp.host（SMTP 服务器地址）');
     if (!user) missing.push('smtp.user（发件邮箱）');
@@ -33,8 +35,8 @@ function smtpConfig() {
         secure: port === 465,
         user,
         pass,
-        fromAddr,
-        from: fromAddr ? `"${fromName}" <${fromAddr}>` : '',
+        fromAddr: fromRaw && !fromRaw.includes('<') ? fromRaw : user,
+        from: fromRaw ? (fromRaw.includes('<') ? fromRaw : `"${fromName}" <${fromRaw}>`) : user ? `"${fromName}" <${user}>` : '',
         missing,
         ready: missing.length === 0
     };

@@ -142,3 +142,39 @@ bash scripts/import-operators.sh
 ```
 
 导入后默认均为只读运维；管理员仅 `northland@xuanjian.top`。
+
+## 10. v2.1.0 线上实例（2026-12-10 部署记录）
+
+| 项 | 值 |
+| --- | --- |
+| 主机 | `143.20.156.16`（4 核 / 8G，Ubuntu 26.04 LTS，内网名 ZT1356437450） |
+| 代码路径 | `/opt/northland-monitor`（`server/` 主控、`web/dist` 前端、`agent/agent.js`） |
+| 数据库 | `/opt/northland-monitor/server/data/monitor.db`（schema v4，WAL） |
+| 加密密钥 | `/opt/northland-monitor/server/.env` 内 `SECRET_KEY`（**必须备份，丢失后 SMTP/七牛凭据需重新录入**） |
+| 进程守护 | systemd `northland-monitor.service`（`Restart=always`，日志 `/var/log/northland-monitor.log`） |
+| 监听 | `127.0.0.1:3004` |
+| 反代 | nginx `monitor.xuanjian.top`（80）→ 3004；另开 `:8080 default_server` 供 IP 直连 |
+| 访问 | `http://143.20.156.16:8080/`（已验证）；`https://monitor.xuanjian.top` 需把 Cloudflare 源站指向本机 80 |
+| 运维名单 | 初始 `morzane_work@foxmail.com`、`wzhuser2021@163.com`（level 1）、`northland@xuanjian.top`（level 2 管理员） |
+| 邮件 | 已实测：`mail:diagnose --verify` 握手通过，测试邮件与登录验证码均投递成功（mail_log 有记录） |
+
+常用命令：
+
+```bash
+systemctl status northland-monitor
+systemctl restart northland-monitor
+tail -f /var/log/northland-monitor.log
+cd /opt/northland-monitor/server && npm run mail:diagnose -- --verify
+```
+
+重新部署（本地打包 → 上传 → 解包 → 重启）：
+
+```bash
+# 本地产物：server/src、server/scripts、server/test、server/install、server/package.json、web/dist、agent/agent.js
+tar -czf northland-v2.tgz -C stage .
+scp northland-v2.tgz root@143.20.156.16:/tmp/
+tar -xzf /tmp/northland-v2.tgz -C /opt/northland-monitor
+cd /opt/northland-monitor/server && npm install --omit=dev && npm test
+systemctl restart northland-monitor
+```
+

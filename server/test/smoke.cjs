@@ -23,9 +23,15 @@ process.env.HOST = '127.0.0.1';
 process.env.COOKIE_SECURE = '0';
 process.env.NODE_ENV = 'test';
 // 邮件与七牛保持未配置，验证降级路径
+// 关键：禁止 dotenv 读取线上的 server/.env，否则真实 SMTP / 运维名单会让断言结果随部署环境变化
+process.env.MONITOR_SKIP_DOTENV = '1';
 delete process.env.SMTP_HOST;
 delete process.env.SMTP_USER;
 delete process.env.QINIU_AK;
+delete process.env.SEED_OPERATORS;
+delete process.env.SEED_ADMIN_EMAIL;
+delete process.env.NOTIFY_EMAILS;
+delete process.env.REPORT_RECIPIENTS;
 
 const BASE = 'http://127.0.0.1:3999';
 const COOKIE_NAME = 'xj_monitor_sid';

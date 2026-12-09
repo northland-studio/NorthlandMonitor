@@ -52,7 +52,15 @@ ok(safeFilePath('/etc/passwd') === null, '/etc/passwd 不在允许根目录');
 ok(safeFilePath('/root/.ssh/id_rsa') !== null || !POSIX, '/root 下文件允许（仅在允许根内）');
 ok(safeFilePath('/var/www/../../etc/shadow') === null, '包含 .. 的路径直接被拒');
 okPosix(safeFilePath('/var/www/a.js') !== null, '/var/www 下文件允许');
-ok(safeFilePath('relative/file.log') === null || String(safeFilePath('relative/file.log')).includes('var'), '相对路径被规范化后仍需落在允许根内');
+// 相对路径会被解析到当前工作目录，而从 /opt 或 /var 下跑测试时它本来就落在允许根内，
+// 所以先把 cwd 切到根目录，断言才能真实反映"规范化后仍受限于允许根"这一行为
+const originCwd = process.cwd();
+process.chdir(POSIX ? '/' : 'C:\\');
+try {
+    ok(safeFilePath('relative/file.log') === null, '相对路径被规范化后仍需落在允许根内');
+} finally {
+    process.chdir(originCwd);
+}
 
 console.log('\n[3] 只有白名单动作存在');
 ok(!('shell' in ACTIONS) && !('exec' in ACTIONS), '不存在任意命令执行动作');
