@@ -374,7 +374,10 @@ router.post('/actions', requireAuth, (req, res) => {
     const s = db.prepare('SELECT * FROM servers WHERE id = ? AND deleted_at IS NULL').get(Number(serverId));
     if (!s) return res.status(404).json({ ok: false, error: '节点不存在' });
     if (!s.enabled) return res.status(400).json({ ok: false, error: '该节点已停用，请先启用' });
-    const auto = READONLY_ACTIONS.has(String(type));
+    // 只读动作免审批；破坏性动作默认需审批，但 security.requireApproval=0 时直通（同样写审计）
+    const readonly = READONLY_ACTIONS.has(String(type));
+    const skipApproval = !readonly && String(getSetting('security.requireApproval') || '1') === '0';
+    const auto = readonly || skipApproval;
     const info = db
         .prepare(
             `INSERT INTO actions (server_id, type, params, status, reason, requested_by, created_at, approved_by, approved_at)
@@ -388,11 +391,11 @@ router.post('/actions', requireAuth, (req, res) => {
             String(reason || '').slice(0, 500),
             req.session.email,
             Date.now(),
-            auto ? 'system:auto' : null,
+            auto ? (readonly ? 'system:auto' : 'system:approval-disabled') : null,
             auto ? Date.now() : null
         );
-    audit(req, auto ? 'action.auto' : 'action.request', `${serverId}/${type}`, params);
-    res.json({ ok: true, id: info.lastInsertRowid, status: auto ? 'approved' : 'pending', auto });
+    audit(req, auto ? (readonly ? 'action.auto' : 'action.direct') : 'action.request', `${serverId}/${type}`, params);
+    res.json({ ok: true, id: info.lastInsertRowid, status: auto ? 'approved' : 'pending', auto, readonly });
 });
 
 router.post('/actions/:id/approve', requireAdmin, (req, res) => {

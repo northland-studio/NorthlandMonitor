@@ -1,5 +1,49 @@
 # 部署与迁移说明（Northland Monitor v2）
 
+## 0. v2.1 首次部署清单（先读这段）
+
+v2.1 相对 v2.0 有**数据库迁移**（`PRAGMA user_version` v1→v4）与**新的加密主密钥**，按顺序做：
+
+```bash
+# 1) 备份（WAL 模式必须连 -wal/-shm 一起备份）
+sqlite3 /var/www/monitor-v2/server/data/monitor.db ".backup '/root/monitor-$(date +%F).db'"
+
+# 2) 生成/确认加密主密钥（加密 SMTP 密码与七牛 AK/SK）
+#    已有 SECRET_KEY 就沿用；没有的话首次启动会生成 server/data/.secret（0600）
+#    迁移服务器时必须把这个值一起搬走，否则历史密文解不开
+echo "SECRET_KEY=$(openssl rand -hex 32)" >> /var/www/monitor-v2/server/.env
+
+# 3) 换代码
+rsync -a --delete /root/stage/web/dist/  /var/www/monitor-v2/web/dist/
+rsync -a /root/stage/server/src/         /var/www/monitor-v2/server/src/
+cp /root/stage/server/install/agent.js   /var/www/monitor-v2/server/install/agent.js
+cp /root/stage/server/scripts/mail-diagnose.cjs /var/www/monitor-v2/server/scripts/
+
+# 4) 装依赖（v2.1 新增 nodemailer 之外的 lib 均无新依赖，但仍建议 npm ci）
+cd /var/www/monitor-v2/server && npm install --omit=dev
+
+# 5) 自检 → 重启 → 验证
+npm run test:guard && npm run test:smoke
+node --check src/index.js
+pm2 restart monitor-v2 --update-env
+curl -s https://monitor.xuanjian.top/api/health
+
+# 6) 邮件链路体检（这一步能直接告出「为什么发不出去」）
+npm run mail:diagnose -- --verify
+```
+
+**上线后必做的一件事**：打开面板「设置 → 邮件通知」，确认「通道状态」是「配置完整」，
+用「发送测试邮件」实发一封验证。v2.0 的邮件是静默失败的，v2.1 每条发信都会落 `mail_log`，
+发不出去会在页面上直接显示错误原因。
+
+Agent 升级（所有节点都要做，v2.0 的 Agent 有命令注入）：
+
+```bash
+curl -fsSL https://<主控域名>/install/agent.sh | sudo bash -s -- --master https://<主控域名> --token <一次性Token>
+# 或就地替换
+scp agent/agent.js root@<host>:/opt/xuanjian-agent/agent.js && ssh root@<host> systemctl restart xuanjian-agent
+```
+
 ## 1. 环境事实
 
 | 角色 | 主机 | 路径 / 服务 |
