@@ -190,6 +190,12 @@ function startJobs() {
                 Date.now() - 60 * 86400000
             );
 
+            // 大批量 DELETE 之后回收页与更新统计信息，避免数据库文件只涨不缩、查询计划退化
+            if (deleted) {
+                db.pragma('incremental_vacuum');
+                db.pragma('optimize');
+            }
+
             // 软删除超过 30 天的节点：物理清理指标/告警/动作/令牌
             const goneCutoff = Date.now() - 30 * 86400000;
             const gone = db.prepare('SELECT id FROM servers WHERE deleted_at IS NOT NULL AND deleted_at < ?').all(goneCutoff);
